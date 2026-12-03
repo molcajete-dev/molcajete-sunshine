@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sunshine Stream</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <main id="stage" class="stage" tabindex="0">
+      <video id="webrtc-video" class="surface" autoplay playsinline></video>
+      <canvas id="webcodecs-canvas" class="surface" hidden></canvas>
+
+      <div id="hud" class="hud" data-visible="true">
+        <span id="hud-transport" class="pill pill-transport">Connecting</span>
+        <span id="hud-resolution" class="pill pill-muted">--</span>
+        <span id="hud-readonly" class="pill pill-warn" hidden>View only</span>
+        <button id="btn-unmute" class="hud-btn" type="button" hidden>Enable audio</button>
+        <button id="btn-pointer" class="hud-btn" type="button">Lock mouse</button>
+        <button id="btn-fullscreen" class="hud-btn" type="button">Fullscreen</button>
+        <button id="btn-menu" class="hud-btn" type="button">Menu</button>
+      </div>
+
+      <div id="banner" class="banner" hidden></div>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
