@@ -7,7 +7,6 @@ use anyhow::{Context, anyhow, bail};
 use bytes::Bytes;
 use moonlight_common::crypto::rustcrypto::RustCryptoBackend;
 use moonlight_common::high::tokio::MoonlightHost;
-use moonlight_common::http::client::tokio::TokioClient;
 use moonlight_common::http::pair::{PairPin, PairingCryptoBackend};
 use moonlight_common::http::{ClientIdentifier, ClientSecret, DEFAULT_HTTP_PORT, ServerIdentifier};
 use moonlight_common::stream::audio::{AudioConfig, AudioFrame};
@@ -35,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+use crate::http_client::SunshineHttpClient;
 use crate::manifest::SelectOption;
 
 const PAIR_JOB_TTL: Duration = Duration::from_secs(180);
@@ -658,7 +658,7 @@ async fn run_pairing(
     client_key: ClientSecret,
     pin: PairPin,
 ) -> anyhow::Result<(PairedIdentity, Vec<SelectOption>)> {
-    let client = MoonlightHost::<TokioClient>::new(hostname, port, Some(unique_id.clone()))
+    let client = MoonlightHost::<SunshineHttpClient>::new(hostname, port, Some(unique_id.clone()))
         .map_err(|e| anyhow!("{e}"))?;
 
     client
@@ -725,7 +725,7 @@ pub async fn handle_fetch_apps(req: &ActionRequest) -> ActionResponse {
         Err(err) => return ActionResponse::failed(format!("Invalid paired credentials: {err}")),
     };
 
-    let client = match MoonlightHost::<TokioClient>::new(hostname, port, parsed.unique_id) {
+    let client = match MoonlightHost::<SunshineHttpClient>::new(hostname, port, parsed.unique_id) {
         Ok(c) => c,
         Err(err) => return ActionResponse::failed(format!("Failed to initialize client: {err}")),
     };
@@ -803,7 +803,7 @@ pub struct StartedStream {
 }
 
 pub struct MoonlightRustEngine {
-    host: MoonlightHost<TokioClient>,
+    host: MoonlightHost<SunshineHttpClient>,
     stream: MoonlightStream,
     negotiated_format: VideoFormat,
     quit_app_on_exit: bool,
@@ -812,7 +812,7 @@ pub struct MoonlightRustEngine {
 impl MoonlightRustEngine {
     pub async fn connect(opts: &StreamOptions) -> anyhow::Result<StartedStream> {
         let parsed = opts.identity.parse()?;
-        let host = MoonlightHost::<TokioClient>::new(
+        let host = MoonlightHost::<SunshineHttpClient>::new(
             opts.hostname.clone(),
             opts.port,
             parsed.unique_id.clone(),

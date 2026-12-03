@@ -1,4 +1,5 @@
 mod config;
+mod http_client;
 mod manifest;
 mod server;
 mod session;
