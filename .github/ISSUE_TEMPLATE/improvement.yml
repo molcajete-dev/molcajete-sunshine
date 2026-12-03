@@ -1,0 +1,44 @@
+name: Improvement
+description: Make something that already works faster, cheaper or easier to use.
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      multiple: true
+      options:
+        - "server (HTTP API, manifest, session lifecycle, pairing)"
+        - "sunshine (Moonlight client, streaming engine, input mapping)"
+        - "webrtc (UDP mux, RTP tracks, DataChannels)"
+        - "web (embedded browser player, WebCodecs, input capture)"
+        - "docker (containers and test targets)"
+        - "docs"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is slow, costly or awkward today. Include measurements if you have them.
+    validations:
+      required: true
+
+  - type: textarea
+    id: ideas
+    attributes:
+      label: Ideas
+      description: Possible approaches. A rough list is fine.
+      placeholder: |
+        - ...
+    validations:
+      required: false
+
+  - type: textarea
+    id: measure
+    attributes:
+      label: How to measure
+      description: How we can tell the change worked.
+    validations:
+      required: false

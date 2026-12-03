@@ -1,0 +1,78 @@
+name: Bug
+description: Something does not work as it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search the [open and closed issues](https://github.com/molcajete-dev/molcajete-sunshine/issues?q=is%3Aissue) first.
+        Please do not report security problems here. Contact the maintainer privately instead.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Where the problem shows up. Pick more than one if unsure.
+      multiple: true
+      options:
+        - "server (HTTP API, manifest, session lifecycle, pairing)"
+        - "sunshine (Moonlight client, streaming engine, input mapping)"
+        - "webrtc (UDP mux, RTP tracks, DataChannels)"
+        - "web (embedded browser player, WebCodecs, input capture)"
+        - "docker (containers and test targets)"
+        - "docs"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Affects version
+      description: Release version or commit hash you are running.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Anything below that applies.
+      value: |
+        - Host server (e.g. Sunshine 2025.x on Windows 11, Apollo, Linux X11/Wayland):
+        - Transport: WebRTC (UDP) / WebSocket (WebCodecs)
+        - Video codec: H.264 / HEVC
+        - Browser and OS:
+        - molcajete-gateway version:
+        - Deployment: cargo run / Docker / Kubernetes
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What happens, and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Plugin logs at debug level (`RUST_LOG=molcajete_sunshine=debug`), gateway logs, and browser console output if the problem is in the player.
+        Remove passwords, tokens and hostnames you do not want to share.
+      render: text
+    validations:
+      required: false

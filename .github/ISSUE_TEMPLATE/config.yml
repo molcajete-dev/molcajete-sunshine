@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Core molcajete gateway, Web UI, or RDP/VNC/SSH protocols
+    url: https://github.com/molcajete-dev/molcajete/issues/new/choose
+    about: Issues outside the Sunshine plugin (auth, RBAC, core proxy, built-in protocols) belong in the main molcajete repository.
