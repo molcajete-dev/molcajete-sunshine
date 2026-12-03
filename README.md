@@ -74,6 +74,18 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+## Local Testing with Containerized Sunshine
+
+If you do not have a physical Sunshine host available, [docker/compose.yml](docker/compose.yml) runs a headless `lizardbyte/sunshine` instance (`Xvfb` + `openbox` + live clock/terminal window + `software` x264 encoder) bound to `127.0.0.1`:
+
+```sh
+docker compose -f docker/compose.yml up -d --build
+```
+
+- Sunshine Web UI: `https://127.0.0.1:47990` (default credentials: `admin` / `sunshine123`)
+- Sunshine GameStream HTTP port: `127.0.0.1:47989`
+- When `/dev/uinput` is absent inside the container runtime (for example default WSL2 kernels), virtual keyboard/mouse/controller injection is disabled automatically while PIN pairing, app discovery, and live H.264/Opus streaming work normally.
+
 ## License
 
 Licensed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE)).

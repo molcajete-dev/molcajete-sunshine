@@ -1,0 +1,19 @@
+name: molcajete-sunshine
+
+services:
+  sunshine-test:
+    build:
+      context: ./sunshine-test
+    ports:
+      - "127.0.0.1:47984:47984/tcp"
+      - "127.0.0.1:47989:47989/tcp"
+      - "127.0.0.1:47990:47990/tcp"
+      - "127.0.0.1:48010:48010/tcp"
+      - "127.0.0.1:47998:47998/udp"
+      - "127.0.0.1:47999:47999/udp"
+      - "127.0.0.1:48000:48000/udp"
+    environment:
+      SUNSHINE_USER: admin
+      SUNSHINE_PASS: sunshine123
+    ipc: host
+    shm_size: "256m"
