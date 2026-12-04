@@ -42,14 +42,28 @@ function setTransportHud(mode: 'connecting' | 'webrtc' | 'ws') {
     mode === 'webrtc' ? 'WebRTC (UDP)' : mode === 'ws' ? 'WebSocket' : 'Connecting';
 }
 
-function revealHudTemporarily() {
+function clearHudHideTimer() {
+  if (hudHideTimer !== undefined) {
+    clearTimeout(hudHideTimer);
+    hudHideTimer = undefined;
+  }
+}
+
+function hideHudNow() {
+  clearHudHideTimer();
+  hudEl.dataset.visible = 'false';
+}
+
+function revealHudTemporarily(delayMs = 2200) {
   hudEl.dataset.visible = 'true';
-  if (hudHideTimer !== undefined) clearTimeout(hudHideTimer);
+  clearHudHideTimer();
+  if (!btnUnmute.hidden) return;
   hudHideTimer = window.setTimeout(() => {
-    if (document.pointerLockElement === stageEl) {
+    hudHideTimer = undefined;
+    if (btnUnmute.hidden && !hudEl.matches(':hover') && !hudEl.contains(document.activeElement)) {
       hudEl.dataset.visible = 'false';
     }
-  }, 2200);
+  }, delayMs);
 }
 
 function sendControl(msg: ClientToServerMessage) {
@@ -78,9 +92,12 @@ function switchToWebCodecs(cfg: SessionClientConfig) {
       },
       onFirstFrame: () => {
         emitStatus('connected');
+        revealHudTemporarily();
       },
       onAutoplayBlocked: () => {
         btnUnmute.hidden = false;
+        clearHudHideTimer();
+        hudEl.dataset.visible = 'true';
       },
     });
   }
@@ -117,6 +134,8 @@ function startWebRtc(cfg: SessionClientConfig) {
     },
     onAutoplayBlocked: () => {
       btnUnmute.hidden = false;
+      clearHudHideTimer();
+      hudEl.dataset.visible = 'true';
     },
   });
   void rtc.start().catch(err => {
@@ -151,6 +170,7 @@ function setupSession(cfg: SessionClientConfig) {
   input = new InputController({
     stage: stageEl,
     surface: () => (activeSurface === 'webrtc' ? videoEl : canvasEl),
+    streamSize: () => ({width: config?.width ?? 0, height: config?.height ?? 0}),
     readOnly: cfg.readOnly,
     mouseMode: cfg.mouseMode,
     gamepadEnabled: cfg.gamepad,
@@ -161,7 +181,11 @@ function setupSession(cfg: SessionClientConfig) {
     onPointerLockChange: locked => {
       btnPointer.dataset.active = locked ? 'true' : 'false';
       btnPointer.textContent = locked ? 'Unlock mouse (Esc)' : 'Lock mouse';
-      hudEl.dataset.visible = locked ? 'false' : 'true';
+      if (locked) {
+        hideHudNow();
+      } else {
+        revealHudTemporarily(2200);
+      }
     },
     onOpenMenu: () => {
       if (document.pointerLockElement === stageEl) {
@@ -174,6 +198,7 @@ function setupSession(cfg: SessionClientConfig) {
       if (!btnUnmute.hidden) {
         rtc?.unmuteAudio();
         btnUnmute.hidden = true;
+        revealHudTemporarily(1200);
       }
     },
   });
@@ -236,6 +261,7 @@ function boot() {
     rtc?.unmuteAudio();
     void wc?.unlockAudio();
     btnUnmute.hidden = true;
+    revealHudTemporarily(1200);
     stageEl.focus();
   });
 
@@ -264,9 +290,32 @@ function boot() {
     emitOpenMenu();
   });
 
+  hudEl.addEventListener('mouseenter', () => {
+    clearHudHideTimer();
+    hudEl.dataset.visible = 'true';
+  });
+
+  hudEl.addEventListener('mouseleave', () => {
+    if (btnUnmute.hidden && document.pointerLockElement !== stageEl) {
+      revealHudTemporarily(600);
+    }
+  });
+
   window.addEventListener('mousemove', e => {
-    if (document.pointerLockElement !== stageEl && e.clientY < 56) {
-      hudEl.dataset.visible = 'true';
+    if (document.pointerLockElement === stageEl) return;
+    const inTopCenterEdge =
+      e.clientY <= 4 && e.clientX >= window.innerWidth * 0.3 && e.clientX <= window.innerWidth * 0.7;
+    if (inTopCenterEdge) {
+      revealHudTemporarily(2200);
+    } else if (
+      hudEl.dataset.visible === 'true' &&
+      btnUnmute.hidden &&
+      e.clientY > 72 &&
+      !hudEl.matches(':hover') &&
+      !hudEl.contains(document.activeElement) &&
+      hudHideTimer === undefined
+    ) {
+      revealHudTemporarily(600);
     }
   });
 

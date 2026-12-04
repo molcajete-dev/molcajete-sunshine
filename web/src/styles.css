@@ -55,7 +55,7 @@ body {
 .hud {
   position: fixed;
   top: 12px;
-  right: 12px;
+  left: 50%;
   z-index: 20;
   display: flex;
   flex-wrap: wrap;
@@ -67,7 +67,7 @@ body {
   border: 1px solid var(--surface-border);
   backdrop-filter: blur(10px);
   opacity: 0;
-  transform: translateY(-4px);
+  transform: translate(-50%, -4px);
   transition: opacity 0.18s ease, transform 0.18s ease;
   pointer-events: none;
 }
@@ -76,7 +76,7 @@ body {
 .hud:hover,
 .hud:focus-within {
   opacity: 1;
-  transform: translateY(0);
+  transform: translate(-50%, 0);
   pointer-events: auto;
 }
 
