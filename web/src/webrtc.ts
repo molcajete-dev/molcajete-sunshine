@@ -105,14 +105,22 @@ export class WebRtcClient {
 
   sendReliable(msg: InputMessage): boolean {
     if (this.disposed || this.reliableChannel.readyState !== 'open') return false;
-    this.reliableChannel.send(JSON.stringify(msg));
-    return true;
+    try {
+      this.reliableChannel.send(JSON.stringify(msg));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   sendRealtime(msg: InputMessage): boolean {
     if (this.disposed || this.realtimeChannel.readyState !== 'open') return false;
-    this.realtimeChannel.send(JSON.stringify(msg));
-    return true;
+    try {
+      this.realtimeChannel.send(JSON.stringify(msg));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   unmuteAudio() {

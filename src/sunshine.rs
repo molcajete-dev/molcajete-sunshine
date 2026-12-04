@@ -807,6 +807,7 @@ pub struct MoonlightRustEngine {
     stream: MoonlightStream,
     negotiated_format: VideoFormat,
     quit_app_on_exit: bool,
+    pending_abs_mouse: Option<(i16, i16, i16, i16)>,
 }
 
 impl MoonlightRustEngine {
@@ -930,6 +931,7 @@ impl MoonlightRustEngine {
                 stream,
                 negotiated_format: video_setup.format,
                 quit_app_on_exit: opts.quit_app_on_exit,
+                pending_abs_mouse: None,
             },
         })
     }
@@ -969,7 +971,46 @@ impl MoonlightRustEngine {
 
     pub fn send_input(&mut self, msg: InputMessage) -> anyhow::Result<()> {
         match msg.into_mapped() {
-            MappedInput::Event(ev) => self.stream.send_input(ev).map_err(|e| anyhow!("{e}")),
+            MappedInput::Event(ev) => {
+                match ev {
+                    ClientInputEvent::MouseMoveAbsolute {
+                        x,
+                        y,
+                        reference_width,
+                        reference_height,
+                    } => {
+                        self.pending_abs_mouse = Some((x, y, reference_width, reference_height));
+                    }
+                    ClientInputEvent::MouseMoveRelative { delta_x, delta_y } => {
+                        self.pending_abs_mouse = None;
+                        // Dispatch directly so relative movement stays strictly ordered with
+                        // mouse button events on CHANNEL_MOUSE without batcher delay.
+                        return self
+                            .stream
+                            .send_raw(ControlPacket::MouseMoveRelative { delta_x, delta_y })
+                            .map_err(|e| anyhow!("{e}"));
+                    }
+                    ClientInputEvent::MouseButton { .. } => {
+                        // Flush pending absolute cursor position immediately so the click does not
+                        // arrive on Sunshine ahead of the 1 ms input batcher flush.
+                        if let Some((x, y, reference_width, reference_height)) =
+                            self.pending_abs_mouse.take()
+                        {
+                            self.stream
+                                .send_raw(ControlPacket::MouseMoveAbsolute {
+                                    x,
+                                    y,
+                                    unused: 0,
+                                    reference_width,
+                                    reference_height,
+                                })
+                                .map_err(|e| anyhow!("{e}"))?;
+                        }
+                    }
+                    _ => {}
+                }
+                self.stream.send_input(ev).map_err(|e| anyhow!("{e}"))
+            }
             MappedInput::RequestIdr => self
                 .stream
                 .send_raw(ControlPacket::RequestIdr)

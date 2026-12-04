@@ -276,14 +276,34 @@ impl WebRtcSession {
         pc.on_data_channel(Box::new(move |dc| {
             let input_tx = input_tx.clone();
             let label = dc.label().to_owned();
+            let label_close = label.clone();
+            let label_err = label.clone();
+            let label_msg = label.clone();
             Box::pin(async move {
                 debug!(channel = %label, "WebRTC data channel opened");
+                dc.on_close(Box::new(move || {
+                    let label = label_close.clone();
+                    Box::pin(async move {
+                        debug!(channel = %label, "WebRTC data channel closed");
+                    })
+                }));
+                dc.on_error(Box::new(move |err| {
+                    let label = label_err.clone();
+                    Box::pin(async move {
+                        warn!(channel = %label, error = %err, "WebRTC data channel error");
+                    })
+                }));
                 dc.on_message(Box::new(move |msg: DataChannelMessage| {
                     if read_only {
                         return Box::pin(async {});
                     }
-                    if let Ok(parsed) = serde_json::from_slice::<InputMessage>(&msg.data) {
-                        let _ = input_tx.send(parsed);
+                    match serde_json::from_slice::<InputMessage>(&msg.data) {
+                        Ok(parsed) => {
+                            let _ = input_tx.send(parsed);
+                        }
+                        Err(err) => {
+                            warn!(channel = %label_msg, error = %err, "failed to parse DataChannel input message");
+                        }
                     }
                     Box::pin(async {})
                 }));

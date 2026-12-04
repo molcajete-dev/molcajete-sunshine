@@ -256,10 +256,16 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
             }
 
             Some(input_msg) = dc_input_rx.recv() => {
-                if !read_only
-                    && let Err(err) = engine.send_input(input_msg)
-                {
-                    debug!(session_id = %session_id, error = %err, "failed to send DataChannel input");
+                let mut batch = Vec::with_capacity(16);
+                batch.push(input_msg);
+                while batch.len() < 64 {
+                    match dc_input_rx.try_recv() {
+                        Ok(next) => batch.push(next),
+                        Err(_) => break,
+                    }
+                }
+                for coalesced in coalesce_input_batch(batch) {
+                    forward_input(&mut engine, &session_id, "DataChannel", read_only, coalesced);
                 }
             }
 
@@ -340,11 +346,7 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
                                 let _ = engine.request_idr();
                             }
                             ClientToServerMessage::Input { event } => {
-                                if !read_only
-                                    && let Err(err) = engine.send_input(event)
-                                {
-                                    debug!(session_id = %session_id, error = %err, "failed to send WS input");
-                                }
+                                forward_input(&mut engine, &session_id, "WS", read_only, event);
                             }
                             ClientToServerMessage::Hello { .. } => {}
                         }
@@ -422,6 +424,21 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
     info!(session_id = %session_id, "Sunshine session closed");
 }
 
+fn forward_input(
+    engine: &mut MoonlightRustEngine,
+    session_id: &str,
+    source: &str,
+    read_only: bool,
+    input_msg: InputMessage,
+) {
+    if read_only {
+        return;
+    }
+    if let Err(err) = engine.send_input(input_msg) {
+        warn!(session_id = %session_id, source = %source, error = %err, "failed to send input");
+    }
+}
+
 async fn wait_for_hello(
     ws_rx: &mut futures_util::stream::SplitStream<WebSocket>,
 ) -> Option<(u32, u32)> {
@@ -478,4 +495,90 @@ fn encode_audio_frame(
     buf.put_u64(ts_us);
     buf.extend_from_slice(&frame.buffer);
     buf.freeze()
+}
+
+fn coalesce_input_batch(messages: Vec<InputMessage>) -> Vec<InputMessage> {
+    let mut out: Vec<InputMessage> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        match msg {
+            InputMessage::Mr { dx, dy } => {
+                if let Some(InputMessage::Mr {
+                    dx: prev_dx,
+                    dy: prev_dy,
+                }) = out.last_mut()
+                {
+                    let sum_x = (i32::from(*prev_dx) + i32::from(dx))
+                        .clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                        as i16;
+                    let sum_y = (i32::from(*prev_dy) + i32::from(dy))
+                        .clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                        as i16;
+                    if sum_x == 0 && sum_y == 0 {
+                        out.pop();
+                    } else {
+                        *prev_dx = sum_x;
+                        *prev_dy = sum_y;
+                    }
+                } else if dx != 0 || dy != 0 {
+                    out.push(InputMessage::Mr { dx, dy });
+                }
+            }
+            InputMessage::Ma { x, y, w, h } => {
+                if let Some(last @ InputMessage::Ma { .. }) = out.last_mut() {
+                    *last = InputMessage::Ma { x, y, w, h };
+                } else {
+                    out.push(InputMessage::Ma { x, y, w, h });
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_input_batch_merges_adjacent_mouse_moves_around_clicks() {
+        let batch = vec![
+            InputMessage::Mr { dx: 10, dy: -5 },
+            InputMessage::Mr { dx: -10, dy: 5 },
+            InputMessage::Mr { dx: 7, dy: 3 },
+            InputMessage::Mr { dx: 4, dy: -2 },
+            InputMessage::Mb {
+                action: "d".to_string(),
+                btn: 1,
+            },
+            InputMessage::Mr { dx: 2, dy: 1 },
+            InputMessage::Ma {
+                x: 10,
+                y: 20,
+                w: 1920,
+                h: 1080,
+            },
+            InputMessage::Ma {
+                x: 30,
+                y: 40,
+                w: 1920,
+                h: 1080,
+            },
+        ];
+
+        let coalesced = coalesce_input_batch(batch);
+        assert_eq!(coalesced.len(), 4);
+        assert!(matches!(coalesced[0], InputMessage::Mr { dx: 11, dy: 1 }));
+        assert!(matches!(coalesced[1], InputMessage::Mb { btn: 1, .. }));
+        assert!(matches!(coalesced[2], InputMessage::Mr { dx: 2, dy: 1 }));
+        assert!(matches!(
+            coalesced[3],
+            InputMessage::Ma {
+                x: 30,
+                y: 40,
+                w: 1920,
+                h: 1080
+            }
+        ));
+    }
 }
