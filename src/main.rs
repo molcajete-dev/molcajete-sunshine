@@ -4,6 +4,7 @@ mod manifest;
 mod server;
 mod session;
 mod sunshine;
+mod telemetry;
 mod webrtc_bridge;
 mod ws;
 
@@ -12,8 +13,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use tokio::net::TcpListener;
-use tracing::info;
-use tracing_subscriber::EnvFilter;
+use tracing::{error, info, warn};
 
 use crate::config::{CliArgs, Config};
 use crate::server::{AppState, build_router};
@@ -24,16 +24,50 @@ async fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let args = CliArgs::parse();
-    let cfg = Config::from_args(args)?;
+    let (cfg, loaded_from) = Config::load(&args)?;
 
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cfg.log_level));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    telemetry::init_logging(cfg.log_format, &cfg.log_level);
+    match &loaded_from {
+        Some(path) => info!(path = %path.display(), "loaded configuration"),
+        None => info!("no sunshine.toml found, using defaults"),
+    }
+    let telemetry_handle = telemetry::start(&cfg.telemetry(), "sunshine").await?;
+    metrics::gauge!("molcajete_sunshine_sessions_active").set(0.0);
 
     let webrtc = WebRtcContext::init(&cfg).await?;
     let state = AppState::new(cfg.shared_secret.clone(), webrtc);
 
     spawn_reaper(Arc::clone(&state));
+
+    let mut reload = telemetry::reload_signal();
+    let reload_args = args.clone();
+    let reload_startup = cfg.clone();
+    let reload_telemetry = telemetry_handle.clone();
+    let reload_task = tokio::spawn(async move {
+        while reload.changed().await.is_ok() {
+            match Config::load(&reload_args) {
+                Ok((next, _)) => {
+                    let changed = reload_startup.restart_required_changes(&next);
+                    if !changed.is_empty() {
+                        warn!(
+                            settings = ?changed,
+                            "some changed settings require a restart to take effect"
+                        );
+                    }
+                    if let Err(err) = reload_telemetry.set_profiling(next.profiling) {
+                        warn!(error = %err, "failed to toggle profiling on reload");
+                    }
+                    info!(
+                        profiling = reload_telemetry.profiling_enabled(),
+                        "reloaded configuration"
+                    );
+                }
+                Err(err) => {
+                    error!(error = %err, "configuration reload failed; keeping current settings");
+                }
+            }
+        }
+    });
 
     let webrtc_mode = match cfg.webrtc_udp_port {
         None => "ephemeral".to_string(),
@@ -51,6 +85,7 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, build_router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    reload_task.abort();
 
     Ok(())
 }

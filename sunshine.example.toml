@@ -1,0 +1,19 @@
+# Example configuration for molcajete-sunshine.
+#
+# CLI flags and environment variables (MOLCAJETE_SUNSHINE_*) override values
+# set here. Send SIGHUP (`pkill -HUP -x molcajete-sunshine`) to toggle
+# `profiling` at runtime without dropping sessions.
+
+listen = "127.0.0.1:4830"
+# shared_secret_file = "/opt/homebrew/etc/molcajete/sunshine.key"
+
+# Single UDP port for multiplexing WebRTC connections; omit for ephemeral ports
+# or set to 0 to force WebSocket transport.
+# webrtc_udp_port = 4831
+# webrtc_public_ip = "203.0.113.10"
+stun_server = "stun:stun.l.google.com:19302"
+
+log_level = "info"
+# log_format = "json"
+# telemetry_listen = "127.0.0.1:9102"
+# profiling = false
