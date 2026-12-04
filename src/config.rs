@@ -24,13 +24,10 @@ pub struct CliArgs {
     #[arg(long, env = "MOLCAJETE_SUNSHINE_SHARED_SECRET_FILE")]
     pub shared_secret_file: Option<PathBuf>,
 
-    /// Single UDP port used to multiplex all WebRTC connections (0 disables WebRTC and forces WS).
-    #[arg(
-        long,
-        env = "MOLCAJETE_SUNSHINE_WEBRTC_UDP_PORT",
-        default_value_t = 4831
-    )]
-    pub webrtc_udp_port: u16,
+    /// Single UDP port used to multiplex all WebRTC connections (unset uses ephemeral
+    /// per-interface UDP sockets; 0 disables WebRTC and forces WS).
+    #[arg(long, env = "MOLCAJETE_SUNSHINE_WEBRTC_UDP_PORT")]
+    pub webrtc_udp_port: Option<u16>,
 
     /// Optional public IPv4/IPv6 advertised as 1:1 NAT WebRTC host candidate.
     #[arg(long, env = "MOLCAJETE_SUNSHINE_WEBRTC_PUBLIC_IP")]
@@ -66,7 +63,7 @@ pub struct CliArgs {
 pub struct Config {
     pub listen: SocketAddr,
     pub shared_secret: Option<String>,
-    pub webrtc_udp_port: u16,
+    pub webrtc_udp_port: Option<u16>,
     pub webrtc_public_ip: Option<String>,
     pub stun_server: Option<String>,
     pub turn_server: Option<String>,
@@ -140,5 +137,28 @@ trait BoolExt {
 impl BoolExt for bool {
     fn not_then<T>(self, f: impl FnOnce() -> T) -> Option<T> {
         if self { None } else { Some(f()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webrtc_udp_port_defaults_to_ephemeral_mode() -> anyhow::Result<()> {
+        let args = CliArgs::try_parse_from(["molcajete-sunshine"])?;
+        let cfg = Config::from_args(args)?;
+        assert_eq!(cfg.webrtc_udp_port, None);
+        Ok(())
+    }
+
+    #[test]
+    fn webrtc_udp_port_accepts_disable_and_explicit_port() -> anyhow::Result<()> {
+        let disabled = CliArgs::try_parse_from(["molcajete-sunshine", "--webrtc-udp-port", "0"])?;
+        assert_eq!(Config::from_args(disabled)?.webrtc_udp_port, Some(0));
+
+        let muxed = CliArgs::try_parse_from(["molcajete-sunshine", "--webrtc-udp-port", "4831"])?;
+        assert_eq!(Config::from_args(muxed)?.webrtc_udp_port, Some(4831));
+        Ok(())
     }
 }

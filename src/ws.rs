@@ -233,6 +233,7 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
 
     let (rtc_ice_tx, mut rtc_ice_rx) = mpsc::unbounded_channel::<RTCIceCandidateInit>();
     let (dc_input_tx, mut dc_input_rx) = mpsc::unbounded_channel::<InputMessage>();
+    let (rtc_idr_tx, mut rtc_idr_rx) = mpsc::unbounded_channel::<()>();
 
     let mut rtc_session: Option<WebRtcSession> = None;
     let mut ws_fallback_active = !webrtc_enabled;
@@ -242,6 +243,10 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
             _ = cancel.cancelled() => {
                 debug!(session_id = %session_id, "session cancelled by gateway");
                 break;
+            }
+
+            Some(()) = rtc_idr_rx.recv() => {
+                let _ = engine.request_idr();
             }
 
             Some(cand) = rtc_ice_rx.recv() => {
@@ -286,6 +291,7 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
                                     },
                                     rtc_ice_tx.clone(),
                                     dc_input_tx.clone(),
+                                    rtc_idr_tx.clone(),
                                 ).await {
                                     Ok((sess, answer_sdp)) => {
                                         rtc_session = Some(sess);

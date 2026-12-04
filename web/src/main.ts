@@ -103,6 +103,7 @@ function startWebRtc(cfg: SessionClientConfig) {
     onConnected: () => {
       setTransportHud('webrtc');
       emitStatus('connected');
+      sendControl({type: 'idr'});
       revealHudTemporarily();
     },
     onFallback: reason => {
