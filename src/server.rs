@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path, Request, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -194,6 +194,10 @@ fn serve_asset(path: &str) -> Response {
     let mut resp = Response::new(axum::body::Body::from(file.data.into_owned()));
     if let Ok(ct) = HeaderValue::from_str(&mime) {
         resp.headers_mut().insert(CONTENT_TYPE, ct);
+    }
+    if path == "index.html" {
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     resp
 }
@@ -426,6 +430,10 @@ mod tests {
                 .to_str()
                 .unwrap()
                 .starts_with("text/html")
+        );
+        assert_eq!(
+            resp.headers().get(CACHE_CONTROL).unwrap().to_str().unwrap(),
+            "no-store"
         );
     }
 
