@@ -2,6 +2,8 @@
 //! and pprof CPU profiling.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -64,14 +66,49 @@ pub fn init_logging(format: LogFormat, default_filter: &str) {
     }
 }
 
+/// Handle returned by [`start`] to toggle runtime telemetry features such as
+/// CPU profiling without restarting the process.
+#[derive(Clone, Debug, Default)]
+pub struct TelemetryHandle {
+    profiling: Option<Arc<AtomicBool>>,
+}
+
+impl TelemetryHandle {
+    /// Returns `true` when CPU profiling endpoints are currently enabled.
+    pub fn profiling_enabled(&self) -> bool {
+        self.profiling
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    /// Enables or disables CPU profiling endpoints at runtime.
+    ///
+    /// Returns `Ok(true)` if the effective state changed.
+    pub fn set_profiling(&self, enabled: bool) -> anyhow::Result<bool> {
+        let Some(flag) = &self.profiling else {
+            if enabled {
+                tracing::warn!("--profiling has no effect without --telemetry-listen");
+            }
+            return Ok(false);
+        };
+        if enabled && !profiling::is_supported() {
+            profiling::unsupported_error()?;
+        }
+        Ok(flag.swap(enabled, Ordering::Relaxed) != enabled)
+    }
+}
+
 /// Starts the telemetry HTTP listener if configured. Must be called from a
 /// tokio runtime before metrics are recorded.
-pub async fn start(config: &TelemetryConfig, service: &'static str) -> anyhow::Result<bool> {
+pub async fn start(
+    config: &TelemetryConfig,
+    service: &'static str,
+) -> anyhow::Result<TelemetryHandle> {
     let Some(listen) = config.telemetry_listen else {
         if config.profiling {
             tracing::warn!("--profiling has no effect without --telemetry-listen");
         }
-        return Ok(false);
+        return Ok(TelemetryHandle::default());
     };
 
     let handle = install_recorder()?;
@@ -82,6 +119,7 @@ pub async fn start(config: &TelemetryConfig, service: &'static str) -> anyhow::R
     )
     .set(1.0);
 
+    let profiling_flag = Arc::new(AtomicBool::new(config.profiling));
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route(
@@ -96,9 +134,7 @@ pub async fn start(config: &TelemetryConfig, service: &'static str) -> anyhow::R
                 }
             }),
         );
-    if config.profiling {
-        app = profiling::routes(app)?;
-    }
+    app = profiling::routes(app, Arc::clone(&profiling_flag), config.profiling)?;
 
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -109,7 +145,52 @@ pub async fn start(config: &TelemetryConfig, service: &'static str) -> anyhow::R
             tracing::error!(error = %err, "telemetry listener failed");
         }
     });
-    Ok(true)
+    Ok(TelemetryHandle {
+        profiling: Some(profiling_flag),
+    })
+}
+
+/// Watches for configuration reload requests (`SIGHUP` on Unix, `Ctrl+Break`
+/// on Windows).
+pub fn reload_signal() -> tokio::sync::watch::Receiver<u64> {
+    let (tx, rx) = tokio::sync::watch::channel(0u64);
+    #[cfg(unix)]
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(mut sig) => {
+            tokio::spawn(async move {
+                let mut generation = 0u64;
+                while sig.recv().await.is_some() {
+                    generation = generation.wrapping_add(1);
+                    if tx.send(generation).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to install SIGHUP handler; live reload disabled");
+        }
+    }
+    #[cfg(windows)]
+    match tokio::signal::windows::ctrl_break() {
+        Ok(mut sig) => {
+            tokio::spawn(async move {
+                let mut generation = 0u64;
+                while sig.recv().await.is_some() {
+                    generation = generation.wrapping_add(1);
+                    if tx.send(generation).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to install Ctrl+Break handler; live reload disabled");
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    drop(tx);
+    rx
 }
 
 fn builder() -> anyhow::Result<PrometheusBuilder> {
@@ -141,11 +222,12 @@ fn install_recorder() -> anyhow::Result<PrometheusHandle> {
 
 #[cfg(all(feature = "profiling", unix))]
 mod profiling {
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use axum::Router;
-    use axum::extract::Query;
+    use axum::extract::{Query, State};
     use axum::http::{StatusCode, header};
     use axum::response::{IntoResponse, Response};
     use axum::routing::get;
@@ -161,13 +243,32 @@ mod profiling {
         frequency: Option<i32>,
     }
 
-    pub(super) fn routes(app: Router) -> anyhow::Result<Router> {
-        Ok(app
-            .route("/debug/pprof/profile", get(|q| serve(q, Format::Pprof)))
+    pub(super) fn is_supported() -> bool {
+        true
+    }
+
+    pub(super) fn unsupported_error() -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn routes(
+        app: Router,
+        enabled: Arc<AtomicBool>,
+        _initial_enabled: bool,
+    ) -> anyhow::Result<Router> {
+        let pprof_router = Router::new()
+            .route(
+                "/debug/pprof/profile",
+                get(|State(enabled): State<Arc<AtomicBool>>, q| serve(enabled, q, Format::Pprof)),
+            )
             .route(
                 "/debug/pprof/flamegraph",
-                get(|q| serve(q, Format::Flamegraph)),
-            ))
+                get(|State(enabled): State<Arc<AtomicBool>>, q| {
+                    serve(enabled, q, Format::Flamegraph)
+                }),
+            )
+            .with_state(enabled);
+        Ok(app.merge(pprof_router))
     }
 
     #[derive(Clone, Copy)]
@@ -176,7 +277,14 @@ mod profiling {
         Flamegraph,
     }
 
-    async fn serve(Query(q): Query<ProfileQuery>, format: Format) -> Response {
+    async fn serve(
+        enabled: Arc<AtomicBool>,
+        Query(q): Query<ProfileQuery>,
+        format: Format,
+    ) -> Response {
+        if !enabled.load(Ordering::Relaxed) {
+            return (StatusCode::NOT_FOUND, "profiling is disabled").into_response();
+        }
         let seconds = q.seconds.unwrap_or(10).clamp(1, MAX_SECONDS);
         let frequency = q.frequency.unwrap_or(99).clamp(1, 1000);
         let result = tokio::task::spawn_blocking(move || {
@@ -223,11 +331,29 @@ mod profiling {
 
 #[cfg(not(all(feature = "profiling", unix)))]
 mod profiling {
-    pub(super) fn routes(_app: axum::Router) -> anyhow::Result<axum::Router> {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    pub(super) fn is_supported() -> bool {
+        false
+    }
+
+    pub(super) fn unsupported_error() -> anyhow::Result<()> {
         if cfg!(unix) {
             anyhow::bail!("--profiling needs a build with the `profiling` feature")
         }
         anyhow::bail!("--profiling is only available on Unix")
+    }
+
+    pub(super) fn routes(
+        app: axum::Router,
+        _enabled: Arc<AtomicBool>,
+        initial_enabled: bool,
+    ) -> anyhow::Result<axum::Router> {
+        if initial_enabled {
+            unsupported_error()?;
+        }
+        Ok(app)
     }
 }
 
@@ -293,5 +419,37 @@ mod tests {
         .unwrap();
         assert_eq!(text, LogFormat::Text);
         assert_eq!(json, LogFormat::Json);
+    }
+
+    #[cfg(all(feature = "profiling", unix))]
+    #[tokio::test]
+    async fn profiling_gate_toggles_between_404_and_enabled() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt as _;
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let app = profiling::routes(Router::new(), Arc::clone(&flag), false).unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/debug/pprof/profile?seconds=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let handle = TelemetryHandle {
+            profiling: Some(Arc::clone(&flag)),
+        };
+        assert!(!handle.profiling_enabled());
+        assert!(handle.set_profiling(true).unwrap());
+        assert!(handle.profiling_enabled());
+        assert!(!handle.set_profiling(true).unwrap());
+        assert!(handle.set_profiling(false).unwrap());
+        assert!(!handle.profiling_enabled());
     }
 }
