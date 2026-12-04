@@ -224,7 +224,9 @@ impl WebRtcSession {
                 ..Default::default()
             },
             "video".to_owned(),
-            "sunshine".to_owned(),
+            // Separate stream ids keep the browser from lip-syncing video to the audio jitter
+            // buffer, which otherwise holds every frame back by the audio playout delay.
+            "sunshine-video".to_owned(),
         ));
         let video_sender = pc
             .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>)
@@ -241,7 +243,7 @@ impl WebRtcSession {
                     ..Default::default()
                 },
                 "audio".to_owned(),
-                "sunshine".to_owned(),
+                "sunshine-audio".to_owned(),
             ));
             let audio_sender = pc
                 .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
