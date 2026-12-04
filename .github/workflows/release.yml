@@ -1,0 +1,494 @@
+# Builds multi-arch Docker images (GHCR), native binary archives (Linux,
+# macOS, Windows), SLSA provenance attestations, and package manager manifests
+# when a release tag (`v*`) is pushed.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0 or v0.2.0-rc.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate-and-web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      major: ${{ steps.meta.outputs.major }}
+      minor: ${{ steps.meta.outputs.minor }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Validate tag and Cargo.toml version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, tomllib
+
+          tag = os.environ["INPUT_TAG"] or os.environ["REF_NAME"]
+          if not tag.startswith("v"):
+              raise SystemExit(f"Tag must start with 'v', got {tag!r}")
+          version = tag[1:]
+          m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$", version)
+          if not m:
+              raise SystemExit(f"Invalid semantic version tag {tag!r}")
+          major, minor = m.group(1), m.group(2)
+          base_ver = version.split("-", 1)[0]
+          is_prerelease = "true" if "-" in version else "false"
+
+          with open("Cargo.toml", "rb") as f:
+              cargo_ver = tomllib.load(f)["package"]["version"]
+          if cargo_ver not in (version, base_ver):
+              raise SystemExit(
+                  f"Cargo.toml package version {cargo_ver!r} does not match tag {tag!r}"
+              )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version={version}\n")
+              out.write(f"major={major}\n")
+              out.write(f"minor={minor}\n")
+              out.write(f"is_prerelease={is_prerelease}\n")
+          PY
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.0"
+
+      - name: Build embedded web player
+        run: bun install --frozen-lockfile && bun run typecheck && bun run build
+        working-directory: web
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+
+  build-binaries:
+    needs: validate-and-web
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            ext: tar.gz
+            bin_ext: ""
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            ext: tar.gz
+            bin_ext: ""
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            ext: tar.gz
+            bin_ext: ""
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            ext: zip
+            bin_ext: ".exe"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build molcajete-sunshine (with embedded web player)
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke test binary
+        shell: bash
+        run: |
+          TARGET_DIR="target/${{ matrix.target }}/release"
+          "${TARGET_DIR}/molcajete-sunshine${{ matrix.bin_ext }}" --version
+
+      - name: Package archive (Unix)
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        env:
+          TAG: ${{ needs.validate-and-web.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          STAGE="molcajete-sunshine-${TAG}-${TARGET}"
+          mkdir -p "${STAGE}/systemd" dist
+          cp "target/${TARGET}/release/molcajete-sunshine" "${STAGE}/"
+          cp LICENSE README.md "${STAGE}/"
+          cp deploy/systemd/molcajete-sunshine.service "${STAGE}/systemd/"
+          tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+
+      - name: Package archive (Windows)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.validate-and-web.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $stage = "molcajete-sunshine-$env:TAG-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
+          Copy-Item "target/$env:TARGET/release/molcajete-sunshine.exe" "$stage/"
+          Copy-Item LICENSE, README.md, deploy/windows/run-sunshine.ps1 "$stage/"
+          Compress-Archive -Path $stage -DestinationPath "dist/$stage.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/molcajete-sunshine-*
+          retention-days: 1
+
+  docker-build:
+    needs: validate-and-web
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch_slug: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch_slug: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push architecture digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            CARGO_PROFILE=release
+          labels: |
+            org.opencontainers.image.version=${{ needs.validate-and-web.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=image,name=ghcr.io/molcajete-dev/molcajete-sunshine,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=sunshine-${{ matrix.arch_slug }}
+          cache-to: type=gha,mode=max,scope=sunshine-${{ matrix.arch_slug }}
+
+      - name: Save digest
+        run: |
+          mkdir -p digests
+          printf '%s\n' "${{ steps.build.outputs.digest }}" > "digests/sunshine-${{ matrix.arch_slug }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch_slug }}
+          path: digests/sunshine-${{ matrix.arch_slug }}
+          retention-days: 1
+
+  docker-merge:
+    needs: [validate-and-web, docker-build]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest
+        id: manifest
+        env:
+          IMAGE_REF: ghcr.io/molcajete-dev/molcajete-sunshine
+          VERSION: ${{ needs.validate-and-web.outputs.version }}
+          MAJOR: ${{ needs.validate-and-web.outputs.major }}
+          MINOR: ${{ needs.validate-and-web.outputs.minor }}
+          IS_PRERELEASE: ${{ needs.validate-and-web.outputs.is_prerelease }}
+        run: |
+          AMD64_DIGEST=$(cat "digests/sunshine-amd64")
+          ARM64_DIGEST=$(cat "digests/sunshine-arm64")
+
+          TAGS=(-t "${IMAGE_REF}:${VERSION}")
+          if [ "${IS_PRERELEASE}" != "true" ]; then
+            TAGS+=(
+              -t "${IMAGE_REF}:${MAJOR}.${MINOR}"
+              -t "${IMAGE_REF}:${MAJOR}"
+              -t "${IMAGE_REF}:latest"
+            )
+          fi
+
+          docker buildx imagetools create "${TAGS[@]}" \
+            "${IMAGE_REF}@${AMD64_DIGEST}" \
+            "${IMAGE_REF}@${ARM64_DIGEST}"
+
+          DIGEST=$(docker buildx imagetools inspect "${IMAGE_REF}:${VERSION}" --format '{{.Manifest.Digest}}')
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/molcajete-dev/molcajete-sunshine
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+  github-release:
+    needs: [validate-and-web, build-binaries, docker-merge]
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      sha_linux_x64: ${{ steps.sums.outputs.sha_linux_x64 }}
+      sha_linux_arm64: ${{ steps.sums.outputs.sha_linux_arm64 }}
+      sha_macos_arm64: ${{ steps.sums.outputs.sha_macos_arm64 }}
+      sha_windows_x64: ${{ steps.sums.outputs.sha_windows_x64 }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        id: sums
+        env:
+          TAG: ${{ needs.validate-and-web.outputs.tag }}
+        run: |
+          cd dist
+          sha256sum molcajete-sunshine-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          {
+            echo "sha_linux_x64=$(awk -v f="molcajete-sunshine-${TAG}-x86_64-unknown-linux-gnu.tar.gz" '$2 == f {print $1}' SHA256SUMS.txt)"
+            echo "sha_linux_arm64=$(awk -v f="molcajete-sunshine-${TAG}-aarch64-unknown-linux-gnu.tar.gz" '$2 == f {print $1}' SHA256SUMS.txt)"
+            echo "sha_macos_arm64=$(awk -v f="molcajete-sunshine-${TAG}-aarch64-apple-darwin.tar.gz" '$2 == f {print $1}' SHA256SUMS.txt)"
+            echo "sha_windows_x64=$(awk -v f="molcajete-sunshine-${TAG}-x86_64-pc-windows-msvc.zip" '$2 == f {print $1}' SHA256SUMS.txt)"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/molcajete-sunshine-*"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.validate-and-web.outputs.tag }}
+          name: ${{ needs.validate-and-web.outputs.tag }}
+          prerelease: ${{ needs.validate-and-web.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            dist/molcajete-sunshine-*
+            dist/SHA256SUMS.txt
+          body: |
+            ### Container image (linux/amd64, linux/arm64)
+
+            ```sh
+            docker pull ghcr.io/molcajete-dev/molcajete-sunshine:${{ needs.validate-and-web.outputs.version }}
+            ```
+
+            See the [README](https://github.com/molcajete-dev/molcajete-sunshine#prebuilt-releases) for Docker, Linux systemd, macOS, and Windows deployment instructions.
+
+  publish-homebrew:
+    needs: [validate-and-web, github-release]
+    if: needs.validate-and-web.outputs.is_prerelease != 'true'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Update molcajete-dev/homebrew-tap
+        env:
+          TOKEN: ${{ secrets.PACKAGE_RELEASE_TOKEN }}
+          TAG: ${{ needs.validate-and-web.outputs.tag }}
+          VERSION: ${{ needs.validate-and-web.outputs.version }}
+          SHA_MACOS_ARM64: ${{ needs.github-release.outputs.sha_macos_arm64 }}
+          SHA_LINUX_X64: ${{ needs.github-release.outputs.sha_linux_x64 }}
+          SHA_LINUX_ARM64: ${{ needs.github-release.outputs.sha_linux_arm64 }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "PACKAGE_RELEASE_TOKEN is not configured; skipping Homebrew tap update."
+            exit 0
+          fi
+
+          git clone "https://x-access-token:${TOKEN}@github.com/molcajete-dev/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cat > tap/Formula/molcajete-sunshine.rb <<EOF
+          class MolcajeteSunshine < Formula
+            desc "Sunshine / Moonlight external protocol plugin for molcajete"
+            homepage "https://github.com/molcajete-dev/molcajete-sunshine"
+            version "${VERSION}"
+            license "GPL-3.0-or-later"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/molcajete-dev/molcajete-sunshine/releases/download/${TAG}/molcajete-sunshine-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_MACOS_ARM64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?
+                url "https://github.com/molcajete-dev/molcajete-sunshine/releases/download/${TAG}/molcajete-sunshine-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_ARM64}"
+              elsif Hardware::CPU.intel?
+                url "https://github.com/molcajete-dev/molcajete-sunshine/releases/download/${TAG}/molcajete-sunshine-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_X64}"
+              end
+            end
+
+            def install
+              bin.install "molcajete-sunshine"
+            end
+
+            def post_install
+              (etc/"molcajete").mkpath
+              (var/"log").mkpath
+            end
+
+            service do
+              run [opt_bin/"molcajete-sunshine", "--listen", "127.0.0.1:4830"]
+              working_dir etc/"molcajete"
+              keep_alive true
+              log_path var/"log/molcajete-sunshine.log"
+              error_log_path var/"log/molcajete-sunshine.log"
+            end
+
+            def caveats
+              <<~EOS
+                Run with a shared secret matched by molcajete-gateway:
+                  molcajete-sunshine --listen 127.0.0.1:4830 --shared-secret-file #{etc}/molcajete/sunshine.key
+
+                Or start without a shared secret on localhost using Homebrew services:
+                  brew services start molcajete-sunshine
+              EOS
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/molcajete-sunshine --version")
+            end
+          end
+          EOF
+
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/molcajete-sunshine.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "Update molcajete-sunshine to ${VERSION}"
+            git push
+          fi
+
+  publish-scoop:
+    needs: [validate-and-web, github-release]
+    if: needs.validate-and-web.outputs.is_prerelease != 'true'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Update molcajete-dev/scoop-bucket
+        env:
+          TOKEN: ${{ secrets.PACKAGE_RELEASE_TOKEN }}
+          TAG: ${{ needs.validate-and-web.outputs.tag }}
+          VERSION: ${{ needs.validate-and-web.outputs.version }}
+          SHA_WINDOWS_X64: ${{ needs.github-release.outputs.sha_windows_x64 }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "PACKAGE_RELEASE_TOKEN is not configured; skipping Scoop bucket update."
+            exit 0
+          fi
+
+          git clone "https://x-access-token:${TOKEN}@github.com/molcajete-dev/scoop-bucket.git" bucket-repo
+          mkdir -p bucket-repo/bucket
+          python3 - <<'PY'
+          import json, os
+
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          sha = os.environ["SHA_WINDOWS_X64"]
+          root = f"molcajete-sunshine-{tag}-x86_64-pc-windows-msvc"
+          manifest = {
+              "version": version,
+              "description": "Sunshine / Moonlight external protocol plugin for molcajete",
+              "homepage": "https://github.com/molcajete-dev/molcajete-sunshine",
+              "license": "GPL-3.0-or-later",
+              "architecture": {
+                  "64bit": {
+                      "url": f"https://github.com/molcajete-dev/molcajete-sunshine/releases/download/{tag}/{root}.zip",
+                      "hash": sha,
+                      "extract_dir": root,
+                  }
+              },
+              "bin": ["molcajete-sunshine.exe"],
+              "persist": ["config"],
+              "notes": [
+                  "Optional shared secret files can be placed under $persist_dir\\config\\sunshine.key.",
+                  "Start the plugin with run-sunshine.ps1 in $dir.",
+              ],
+              "checkver": "github",
+              "autoupdate": {
+                  "architecture": {
+                      "64bit": {
+                          "url": "https://github.com/molcajete-dev/molcajete-sunshine/releases/download/v$version/molcajete-sunshine-v$version-x86_64-pc-windows-msvc.zip",
+                          "extract_dir": "molcajete-sunshine-v$version-x86_64-pc-windows-msvc",
+                      }
+                  }
+              },
+          }
+          with open("bucket-repo/bucket/molcajete-sunshine.json", "w") as f:
+              json.dump(manifest, f, indent=4)
+              f.write("\n")
+          PY
+
+          cd bucket-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/molcajete-sunshine.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update molcajete-sunshine to ${VERSION}"
+            git push
+          fi
