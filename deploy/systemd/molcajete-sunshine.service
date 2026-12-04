@@ -1,0 +1,40 @@
+# Systemd unit for molcajete-sunshine.
+#
+# Install:
+#   sudo useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin molcajete || true
+#   sudo install -d -o molcajete -g molcajete /etc/molcajete
+#   sudo install -m 755 molcajete-sunshine /usr/local/bin/molcajete-sunshine
+#   # Generate a shared secret readable by both molcajete-gateway and molcajete-sunshine:
+#   #   openssl rand -hex 32 | sudo tee /etc/molcajete/sunshine.key >/dev/null
+#   #   sudo chown molcajete:molcajete /etc/molcajete/sunshine.key
+#   #   sudo chmod 600 /etc/molcajete/sunshine.key
+#   sudo install -m 644 deploy/systemd/molcajete-sunshine.service /etc/systemd/system/molcajete-sunshine.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now molcajete-sunshine
+#
+# Configure overrides via /etc/molcajete/sunshine.env (for example
+# MOLCAJETE_SUNSHINE_SHARED_SECRET_FILE=/etc/molcajete/sunshine.key or
+# MOLCAJETE_SUNSHINE_LISTEN=127.0.0.1:4830) or `sudo systemctl edit molcajete-sunshine`.
+
+[Unit]
+Description=molcajete Sunshine / Moonlight external protocol plugin
+Documentation=https://github.com/molcajete-dev/molcajete-sunshine#readme
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=molcajete
+Group=molcajete
+WorkingDirectory=/etc/molcajete
+EnvironmentFile=-/etc/molcajete/sunshine.env
+ExecStart=/usr/local/bin/molcajete-sunshine
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

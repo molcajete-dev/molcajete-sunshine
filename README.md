@@ -37,6 +37,29 @@ Or via CLI / environment variable:
 MOLCAJETE_PLUGINS=sunshine=http://127.0.0.1:4830
 ```
 
+## Prebuilt Releases
+
+Prebuilt multi-arch container images (`linux/amd64`, `linux/arm64`) and native binary archives (Linux, macOS, Windows) are published for each release tag:
+
+- **Docker (GHCR)**:
+
+  ```sh
+  docker run -d --name molcajete-sunshine \
+    -p 4830:4830 \
+    -e MOLCAJETE_SUNSHINE_SHARED_SECRET_FILE=/etc/molcajete/sunshine.key \
+    -v /etc/molcajete/sunshine.key:/etc/molcajete/sunshine.key:ro \
+    ghcr.io/molcajete-dev/molcajete-sunshine:latest
+  ```
+
+- **Native archives**: Download `molcajete-sunshine-<tag>-<target>.{tar.gz,zip}` and verify checksums against `SHA256SUMS.txt` on the [Releases page](https://github.com/molcajete-dev/molcajete-sunshine/releases). Linux archives include `systemd/molcajete-sunshine.service`, and Windows archives include `run-sunshine.ps1`.
+- **Homebrew / Scoop** (stable releases):
+
+  ```sh
+  brew install molcajete-dev/tap/molcajete-sunshine
+  # or on Windows:
+  scoop install molcajete-dev/molcajete-sunshine
+  ```
+
 ## Running
 
 ```sh
