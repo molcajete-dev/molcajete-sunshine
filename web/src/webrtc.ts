@@ -47,8 +47,8 @@ export class WebRtcClient {
 
     this.pc.ontrack = event => {
       if (this.disposed) return;
-      // Remote desktop favors latency over smoothness: ask for the smallest jitter buffer the
-      // browser allows instead of its adaptive default (~100 ms on a loss-free LAN).
+      // Remote desktop favors latency over smoothness: ask for the smallest jitter buffer floor
+      // the browser allows alongside server-side stream separation and zero playout-delay hints.
       try {
         event.receiver.jitterBufferTarget = 0;
       } catch {
