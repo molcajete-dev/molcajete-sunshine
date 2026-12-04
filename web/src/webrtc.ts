@@ -62,9 +62,7 @@ export class WebRtcClient {
     this.pc.oniceconnectionstatechange = () => {
       if (this.disposed) return;
       const state = this.pc.iceConnectionState;
-      if (state === 'connected' || state === 'completed') {
-        this.markConnected();
-      } else if (state === 'failed') {
+      if (state === 'failed') {
         this.triggerFailure('WebRTC ICE connection failed');
       }
     };
