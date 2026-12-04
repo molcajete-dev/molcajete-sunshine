@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, anyhow};
 use moonlight_common::stream::audio::AudioFrame;
@@ -28,7 +28,11 @@ use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+use webrtc::rtp::extension::HeaderExtension;
+use webrtc::rtp::extension::playout_delay_extension::PlayoutDelayExtension;
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpHeaderExtensionCapability, RTPCodecType,
+};
 use webrtc::rtp_transceiver::rtp_sender::RTCRtpSender;
 use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
@@ -134,12 +138,72 @@ fn primary_local_ipv4() -> Option<IpAddr> {
     (ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
 }
 
+const PLAYOUT_DELAY_EXTENSION_URI: &str =
+    "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
+const VIDEO_CLOCK_RATE_HZ: f64 = 90_000.0;
+const MIN_VIDEO_STEP_TICKS: u64 = 90; // 1 ms at 90 kHz
+const MAX_VIDEO_STEP_TICKS: u64 = 90_000; // 1000 ms at 90 kHz
+
+/// Tracks wall-clock elapsed time in 90 kHz RTP ticks so `TrackLocalStaticSample`
+/// advances video RTP timestamps accurately when capture fps varies or drops below nominal fps.
+#[derive(Debug)]
+struct VideoFrameClock {
+    default_ticks: u64,
+    origin: Option<Instant>,
+    emitted_ticks: u64,
+}
+
+impl VideoFrameClock {
+    fn new(fps: u32) -> Self {
+        let default_ticks = (VIDEO_CLOCK_RATE_HZ / f64::from(fps.max(1)))
+            .round()
+            .clamp(MIN_VIDEO_STEP_TICKS as f64, MAX_VIDEO_STEP_TICKS as f64)
+            as u64;
+        Self {
+            default_ticks,
+            origin: None,
+            emitted_ticks: 0,
+        }
+    }
+
+    fn next_duration(&mut self, now: Instant) -> Duration {
+        let ticks = match self.origin {
+            None => {
+                self.origin = Some(now);
+                self.emitted_ticks = self.default_ticks;
+                self.default_ticks
+            }
+            Some(origin) => {
+                let elapsed_ticks = (now.saturating_duration_since(origin).as_secs_f64()
+                    * VIDEO_CLOCK_RATE_HZ)
+                    .round() as u64;
+                let target_ticks = elapsed_ticks.saturating_add(self.default_ticks);
+                let raw_delta = target_ticks.saturating_sub(self.emitted_ticks);
+                if raw_delta > MAX_VIDEO_STEP_TICKS {
+                    // Rebase after long idle gaps so the RTP clock stays aligned without jumping
+                    // multiple seconds in a single frame.
+                    self.origin = Some(now);
+                    self.emitted_ticks = self.default_ticks;
+                    MAX_VIDEO_STEP_TICKS
+                } else {
+                    let clamped = raw_delta.max(MIN_VIDEO_STEP_TICKS);
+                    self.emitted_ticks = self.emitted_ticks.saturating_add(clamped);
+                    clamped
+                }
+            }
+        };
+        // Add half a tick so `TrackLocalStaticSample`'s `(secs * 90_000.0) as u32` truncation
+        // recovers the exact integer tick count without cumulative rounding drift.
+        Duration::from_secs_f64((ticks as f64 + 0.5) / VIDEO_CLOCK_RATE_HZ)
+    }
+}
+
 /// Active WebRTC peer connection and RTP tracks for one streaming session.
 pub struct WebRtcSession {
     pc: Arc<RTCPeerConnection>,
     video_track: Arc<TrackLocalStaticSample>,
     audio_track: Option<Arc<TrackLocalStaticSample>>,
-    frame_duration: Duration,
+    video_clock: Mutex<VideoFrameClock>,
     pending_remote_ice: Mutex<Vec<RTCIceCandidateInit>>,
     has_remote_desc: Mutex<bool>,
 }
@@ -171,6 +235,17 @@ impl WebRtcSession {
         let mut media_engine = MediaEngine::default();
         media_engine
             .register_default_codecs()
+            .map_err(|e| anyhow!("{e}"))?;
+        // Ask supporting browsers to render video frames immediately without the default
+        // 10 ms VCMTiming render buffer; peers without the extension simply ignore it.
+        media_engine
+            .register_header_extension(
+                RTCRtpHeaderExtensionCapability {
+                    uri: PLAYOUT_DELAY_EXTENSION_URI.to_owned(),
+                },
+                RTPCodecType::Video,
+                None,
+            )
             .map_err(|e| anyhow!("{e}"))?;
 
         let mut registry = Registry::new();
@@ -224,7 +299,9 @@ impl WebRtcSession {
                 ..Default::default()
             },
             "video".to_owned(),
-            "sunshine".to_owned(),
+            // Separate stream ids keep the browser from lip-syncing video to the audio jitter
+            // buffer, which otherwise holds every frame back by the audio playout delay.
+            "sunshine-video".to_owned(),
         ));
         let video_sender = pc
             .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>)
@@ -241,7 +318,7 @@ impl WebRtcSession {
                     ..Default::default()
                 },
                 "audio".to_owned(),
-                "sunshine".to_owned(),
+                "sunshine-audio".to_owned(),
             ));
             let audio_sender = pc
                 .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
@@ -321,13 +398,12 @@ impl WebRtcSession {
             .await
             .map_err(|e| anyhow!("{e}"))?;
 
-        let frame_duration = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
         Ok((
             Self {
                 pc,
                 video_track,
                 audio_track,
-                frame_duration,
+                video_clock: Mutex::new(VideoFrameClock::new(fps)),
                 pending_remote_ice: Mutex::new(Vec::new()),
                 has_remote_desc: Mutex::new(true),
             },
@@ -346,13 +422,18 @@ impl WebRtcSession {
     }
 
     pub async fn write_video(&self, frame: &OwnedVideoFrame) -> anyhow::Result<()> {
+        let duration = self.video_clock.lock().await.next_duration(Instant::now());
         let sample = Sample {
             data: bytes::Bytes::copy_from_slice(frame.raw()),
             timestamp: SystemTime::now(),
-            duration: self.frame_duration,
+            duration,
             ..Default::default()
         };
         self.video_track
+            .sample_writer()
+            .with_extension(HeaderExtension::PlayoutDelay(PlayoutDelayExtension::new(
+                0, 0,
+            )))
             .write_sample(&sample)
             .await
             .map_err(|e| anyhow!("{e}"))
@@ -459,6 +540,125 @@ mod tests {
             .await?
             .ok_or_else(|| anyhow!("expected WebRtcContext"))?;
         assert!(ctx.mux_single_ip);
+        Ok(())
+    }
+
+    #[test]
+    fn video_frame_clock_tracks_actual_fps_without_cumulative_drift() {
+        let mut clock = VideoFrameClock::new(120);
+        let start = Instant::now();
+        let mut total_ticks = 0u64;
+
+        for i in 0..100 {
+            let d = clock.next_duration(start + Duration::from_millis(i * 20));
+            let truncated = (d.as_secs_f64() * VIDEO_CLOCK_RATE_HZ) as u32;
+            total_ticks += u64::from(truncated);
+        }
+
+        // 99 intervals of 20 ms = 1980 ms = 178_200 ticks, plus one initial nominal frame (750 ticks).
+        let expected = 99 * 1800 + clock.default_ticks;
+        let diff = total_ticks.abs_diff(expected);
+        assert!(
+            diff <= clock.default_ticks,
+            "total_ticks={total_ticks} expected={expected} diff={diff}"
+        );
+    }
+
+    #[test]
+    fn video_frame_clock_clamps_bursts_and_rebases_after_idle_gap() {
+        let mut clock = VideoFrameClock::new(60);
+        let t0 = Instant::now();
+
+        let first = clock.next_duration(t0);
+        assert_eq!(
+            (first.as_secs_f64() * VIDEO_CLOCK_RATE_HZ) as u32,
+            clock.default_ticks as u32
+        );
+
+        // Sub-millisecond burst must clamp to MIN_VIDEO_STEP_TICKS (90 ticks = 1 ms).
+        let burst = clock.next_duration(t0 + Duration::from_micros(200));
+        assert_eq!(
+            (burst.as_secs_f64() * VIDEO_CLOCK_RATE_HZ) as u32,
+            MIN_VIDEO_STEP_TICKS as u32
+        );
+
+        // Long idle gap must clamp to MAX_VIDEO_STEP_TICKS and rebase so subsequent frames stay normal.
+        let t_after_idle = t0 + Duration::from_millis(2500);
+        let after_idle = clock.next_duration(t_after_idle);
+        assert_eq!(
+            (after_idle.as_secs_f64() * VIDEO_CLOCK_RATE_HZ) as u32,
+            MAX_VIDEO_STEP_TICKS as u32
+        );
+
+        let resumed = clock.next_duration(t_after_idle + Duration::from_millis(16));
+        let resumed_ticks = (resumed.as_secs_f64() * VIDEO_CLOCK_RATE_HZ) as u32;
+        assert!(
+            (1400..=1500).contains(&resumed_ticks),
+            "expected ~1440 ticks after rebase, got {resumed_ticks}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_from_offer_negotiates_split_streams_and_playout_delay() -> anyhow::Result<()> {
+        let mut client_me = MediaEngine::default();
+        client_me
+            .register_default_codecs()
+            .map_err(|e| anyhow!("{e}"))?;
+        client_me
+            .register_header_extension(
+                RTCRtpHeaderExtensionCapability {
+                    uri: PLAYOUT_DELAY_EXTENSION_URI.to_owned(),
+                },
+                RTPCodecType::Video,
+                None,
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+        let client_api = APIBuilder::new().with_media_engine(client_me).build();
+        let client_pc = client_api
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let _ = client_pc
+            .add_transceiver_from_kind(RTPCodecType::Video, None)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let _ = client_pc
+            .add_transceiver_from_kind(RTPCodecType::Audio, None)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let offer = client_pc
+            .create_offer(None)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+
+        let ctx = WebRtcContext::init(&test_config(None, None))
+            .await?
+            .ok_or_else(|| anyhow!("expected WebRtcContext"))?;
+        let (ice_tx, _ice_rx) = mpsc::unbounded_channel();
+        let (input_tx, _input_rx) = mpsc::unbounded_channel();
+        let (idr_tx, _idr_rx) = mpsc::unbounded_channel();
+
+        let (session, answer_sdp) = WebRtcSession::create_from_offer(
+            &ctx,
+            WebRtcOfferParams {
+                offer_sdp: offer.sdp,
+                codec: CodecPreference::H264,
+                fps: 60,
+                audio_enabled: true,
+                read_only: false,
+            },
+            ice_tx,
+            input_tx,
+            idr_tx,
+        )
+        .await?;
+
+        assert!(answer_sdp.contains("msid:sunshine-video video"));
+        assert!(answer_sdp.contains("msid:sunshine-audio audio"));
+        assert!(answer_sdp.contains(PLAYOUT_DELAY_EXTENSION_URI));
+
+        session.close().await;
+        let _ = client_pc.close().await;
         Ok(())
     }
 }

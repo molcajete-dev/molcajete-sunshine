@@ -47,6 +47,13 @@ export class WebRtcClient {
 
     this.pc.ontrack = event => {
       if (this.disposed) return;
+      // Remote desktop favors latency over smoothness: ask for the smallest jitter buffer floor
+      // the browser allows alongside server-side stream separation and zero playout-delay hints.
+      try {
+        event.receiver.jitterBufferTarget = 0;
+      } catch {
+        // Ignore browsers that reject or do not implement jitterBufferTarget.
+      }
       this.mediaStream.addTrack(event.track);
       if (this.opts.videoEl.srcObject !== this.mediaStream) {
         this.opts.videoEl.srcObject = this.mediaStream;
