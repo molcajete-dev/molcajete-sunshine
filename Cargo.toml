@@ -3,6 +3,8 @@ name = "molcajete-sunshine"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
+repository = "https://github.com/molcajete-dev/molcajete-sunshine"
+rust-version = "1.94"
 description = "Sunshine / Moonlight remote streaming plugin for molcajete"
 
 [dependencies]
@@ -34,3 +36,13 @@ tower = { version = "0.5", features = ["util"] }
 
 [lints.clippy]
 unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Release build with line tables, so CPU profiles (pprof / Pyroscope) resolve
+# inlined frames to source lines. Used by profiling Docker builds.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
