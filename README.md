@@ -21,7 +21,7 @@ Browser (molcajete React UI)
 
 ## Gateway Configuration
 
-Add the plugin to `gateway.toml`:
+Configure the plugin in `molcajete-gateway` (see the [External Protocol Plugins guide](https://github.com/molcajete-dev/molcajete/blob/main/docs/plugins.md)). Add the plugin to `gateway.toml`:
 
 ```toml
 [[plugins]]
@@ -56,8 +56,13 @@ Prebuilt multi-arch container images (`linux/amd64`, `linux/arm64`) and native b
 
   ```sh
   brew install molcajete-dev/tap/molcajete-sunshine
-  # or on Windows:
-  scoop install molcajete-dev/molcajete-sunshine
+  brew services start molcajete-sunshine
+  ```
+
+  ```powershell
+  # Windows (Scoop):
+  scoop bucket add molcajete https://github.com/molcajete-dev/scoop-bucket
+  scoop install molcajete-sunshine
   ```
 
 ## Running
