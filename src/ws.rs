@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -132,6 +132,7 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
     let session_id = spec.session_id.clone();
     let cancel = spec.cancel.clone();
     let read_only = spec.restrictions.read_only;
+    let mut session_metrics = SessionGuard::new();
 
     info!(
         session_id = %session_id,
@@ -145,10 +146,12 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
     // 1. Wait for client hello (viewport dimensions) or cancellation.
     let hello = tokio::select! {
         _ = cancel.cancelled() => {
+            session_metrics.set_outcome("cancelled");
             state.sessions.finish(&session_id).await;
             return;
         }
         _ = tokio::time::sleep(Duration::from_secs(10)) => {
+            session_metrics.set_outcome("handshake_timeout");
             let _ = send_json(&mut ws_tx, &ServerToClientMessage::Error {
                 message: "Timed out waiting for client handshake".to_string(),
             }).await;
@@ -158,6 +161,7 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
         msg = wait_for_hello(&mut ws_rx) => match msg {
             Some(dims) => dims,
             None => {
+                session_metrics.set_outcome("closed");
                 state.sessions.finish(&session_id).await;
                 return;
             }
@@ -167,6 +171,7 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
     let opts = match StreamOptions::from_parameters(&spec.parameters, hello.0, hello.1) {
         Ok(opts) => opts,
         Err(err) => {
+            session_metrics.set_outcome("invalid_params");
             let _ = send_json(
                 &mut ws_tx,
                 &ServerToClientMessage::Error {
@@ -180,14 +185,23 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
     };
 
     // 2. Connect to the Sunshine host.
+    let connect_started = Instant::now();
     let started = tokio::select! {
         _ = cancel.cancelled() => {
+            session_metrics.set_outcome("cancelled");
             state.sessions.finish(&session_id).await;
             return;
         }
         res = MoonlightRustEngine::connect(&opts) => match res {
-            Ok(s) => s,
+            Ok(s) => {
+                metrics::histogram!("molcajete_sunshine_host_connect_seconds", "outcome" => "ok")
+                    .record(connect_started.elapsed().as_secs_f64());
+                s
+            }
             Err(err) => {
+                metrics::histogram!("molcajete_sunshine_host_connect_seconds", "outcome" => "error")
+                    .record(connect_started.elapsed().as_secs_f64());
+                session_metrics.set_outcome("connect_failed");
                 let msg = format!("Failed to connect to Sunshine host: {err}");
                 warn!(session_id = %session_id, error = %msg);
                 let _ = send_json(&mut ws_tx, &ServerToClientMessage::Status {
@@ -237,15 +251,19 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
 
     let mut rtc_session: Option<WebRtcSession> = None;
     let mut ws_fallback_active = !webrtc_enabled;
+    let mut last_video_at: Option<Instant> = None;
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
+                session_metrics.set_outcome("cancelled");
                 debug!(session_id = %session_id, "session cancelled by gateway");
                 break;
             }
 
             Some(()) = rtc_idr_rx.recv() => {
+                metrics::counter!("molcajete_sunshine_idr_requests_total", "source" => "webrtc")
+                    .increment(1);
                 let _ = engine.request_idr();
             }
 
@@ -265,7 +283,7 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
                     }
                 }
                 for coalesced in coalesce_input_batch(batch) {
-                    forward_input(&mut engine, &session_id, "DataChannel", read_only, coalesced);
+                    forward_input(&mut engine, &session_id, "datachannel", read_only, coalesced);
                 }
             }
 
@@ -305,10 +323,14 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
                                         if send_json(&mut ws_tx, &ServerToClientMessage::Answer { sdp: answer_sdp }).await.is_err() {
                                             break;
                                         }
+                                        metrics::counter!("molcajete_sunshine_idr_requests_total", "source" => "webrtc")
+                                            .increment(1);
                                         let _ = engine.request_idr();
                                     }
                                     Err(err) => {
                                         warn!(session_id = %session_id, error = %err, "WebRTC offer handling failed");
+                                        metrics::counter!("molcajete_sunshine_webrtc_fallbacks_total", "reason" => "offer_failed")
+                                            .increment(1);
                                         if opts.transport == TransportPreference::Auto {
                                             ws_fallback_active = true;
                                             let _ = send_json(&mut ws_tx, &ServerToClientMessage::Fallback {
@@ -318,6 +340,8 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
                                                 fps: started.fps,
                                                 has_audio: opts.audio,
                                             }).await;
+                                            metrics::counter!("molcajete_sunshine_idr_requests_total", "source" => "fallback")
+                                                .increment(1);
                                             let _ = engine.request_idr();
                                         } else {
                                             let _ = send_json(&mut ws_tx, &ServerToClientMessage::Error {
@@ -336,17 +360,23 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
                             ClientToServerMessage::Ice { candidate: None } => {}
                             ClientToServerMessage::Fallback { reason } => {
                                 info!(session_id = %session_id, reason = %reason, "switching session to WebSocket fallback");
+                                metrics::counter!("molcajete_sunshine_webrtc_fallbacks_total", "reason" => "client_fallback")
+                                    .increment(1);
                                 if let Some(sess) = rtc_session.take() {
                                     sess.close().await;
                                 }
                                 ws_fallback_active = true;
+                                metrics::counter!("molcajete_sunshine_idr_requests_total", "source" => "fallback")
+                                    .increment(1);
                                 let _ = engine.request_idr();
                             }
                             ClientToServerMessage::Idr => {
+                                metrics::counter!("molcajete_sunshine_idr_requests_total", "source" => "client")
+                                    .increment(1);
                                 let _ = engine.request_idr();
                             }
                             ClientToServerMessage::Input { event } => {
-                                forward_input(&mut engine, &session_id, "WS", read_only, event);
+                                forward_input(&mut engine, &session_id, "ws", read_only, event);
                             }
                             ClientToServerMessage::Hello { .. } => {}
                         }
@@ -368,6 +398,36 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
             stream_res = engine.next_event() => {
                 match stream_res {
                     Ok(Some(StreamEvent::VideoFrame { frame, codec })) => {
+                        let now = Instant::now();
+                        if let Some(prev) = last_video_at.replace(now) {
+                            let interval = now.duration_since(prev).as_secs_f64();
+                            if interval < 1.0 {
+                                metrics::histogram!("molcajete_sunshine_frame_interval_seconds", "kind" => "video")
+                                    .record(interval);
+                            }
+                        }
+                        let transport = if ws_fallback_active { "ws" } else { "webrtc" };
+                        let codec_label = video_codec_label(codec);
+                        let raw_len = frame.raw().len();
+                        metrics::counter!(
+                            "molcajete_sunshine_frames_total",
+                            "kind" => "video",
+                            "transport" => transport,
+                            "codec" => codec_label,
+                        )
+                        .increment(1);
+                        metrics::counter!(
+                            "molcajete_sunshine_bytes_total",
+                            "kind" => "video",
+                            "transport" => transport,
+                        )
+                        .increment(raw_len as u64);
+                        metrics::histogram!(
+                            "molcajete_sunshine_video_frame_bytes",
+                            "codec" => codec_label,
+                        )
+                        .record(raw_len as f64);
+
                         if ws_fallback_active {
                             let bytes = encode_video_frame(&frame, codec);
                             if ws_tx.send(Message::Binary(bytes)).await.is_err() {
@@ -383,6 +443,21 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
                         if !opts.audio {
                             continue;
                         }
+                        let transport = if ws_fallback_active { "ws" } else { "webrtc" };
+                        metrics::counter!(
+                            "molcajete_sunshine_frames_total",
+                            "kind" => "audio",
+                            "transport" => transport,
+                            "codec" => "opus",
+                        )
+                        .increment(1);
+                        metrics::counter!(
+                            "molcajete_sunshine_bytes_total",
+                            "kind" => "audio",
+                            "transport" => transport,
+                        )
+                        .increment(frame.buffer.len() as u64);
+
                         if ws_fallback_active {
                             let bytes = encode_audio_frame(&frame);
                             if ws_tx.send(Message::Binary(bytes)).await.is_err() {
@@ -405,6 +480,7 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
                     }
                     Ok(None) => break,
                     Err(err) => {
+                        session_metrics.set_outcome("stream_error");
                         warn!(session_id = %session_id, error = %err, "Moonlight stream error");
                         let _ = send_json(&mut ws_tx, &ServerToClientMessage::Error {
                             message: err.to_string(),
@@ -427,15 +503,59 @@ async fn run_ws_session(socket: WebSocket, spec: SessionSpec, state: Arc<AppStat
 fn forward_input(
     engine: &mut MoonlightRustEngine,
     session_id: &str,
-    source: &str,
+    source: &'static str,
     read_only: bool,
     input_msg: InputMessage,
 ) {
     if read_only {
         return;
     }
+    metrics::counter!("molcajete_sunshine_input_events_total", "source" => source).increment(1);
     if let Err(err) = engine.send_input(input_msg) {
         warn!(session_id = %session_id, source = %source, error = %err, "failed to send input");
+    }
+}
+
+struct SessionGuard {
+    started_at: Instant,
+    outcome: &'static str,
+}
+
+impl SessionGuard {
+    fn new() -> Self {
+        metrics::gauge!("molcajete_sunshine_sessions_active").increment(1.0);
+        Self {
+            started_at: Instant::now(),
+            outcome: "closed",
+        }
+    }
+
+    fn set_outcome(&mut self, outcome: &'static str) {
+        self.outcome = outcome;
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        metrics::gauge!("molcajete_sunshine_sessions_active").decrement(1.0);
+        metrics::counter!("molcajete_sunshine_sessions_total", "outcome" => self.outcome)
+            .increment(1);
+        metrics::histogram!("molcajete_sunshine_session_duration_seconds")
+            .record(self.started_at.elapsed().as_secs_f64());
+    }
+}
+
+fn video_codec_label(codec: VideoFormat) -> &'static str {
+    match codec {
+        VideoFormat::H264 | VideoFormat::H264High8_444 => "h264",
+        VideoFormat::H265
+        | VideoFormat::H265Main10
+        | VideoFormat::H265Rext8_444
+        | VideoFormat::H265Rext10_444 => "h265",
+        VideoFormat::Av1Main8
+        | VideoFormat::Av1Main10
+        | VideoFormat::Av1High8_444
+        | VideoFormat::Av1High10_444 => "av1",
     }
 }
 

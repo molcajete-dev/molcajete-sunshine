@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use anyhow::{Context, bail};
 use clap::Parser;
 
+use crate::telemetry::{LogFormat, TelemetryConfig};
+
 /// Command-line and environment configuration for `molcajete-sunshine`.
 #[derive(Debug, Clone, Parser)]
 #[command(name = "molcajete-sunshine", version, about)]
@@ -56,6 +58,30 @@ pub struct CliArgs {
     /// Tracing filter level (overridden by RUST_LOG when present).
     #[arg(long, env = "MOLCAJETE_SUNSHINE_LOG_LEVEL", default_value = "info")]
     pub log_level: String,
+
+    /// Log output format (text or json).
+    #[arg(
+        long,
+        env = "MOLCAJETE_SUNSHINE_LOG_FORMAT",
+        value_enum,
+        default_value_t = LogFormat::Text
+    )]
+    pub log_format: LogFormat,
+
+    /// Address of the telemetry HTTP listener (/metrics, /healthz, /debug/pprof/*).
+    #[arg(long, env = "MOLCAJETE_SUNSHINE_TELEMETRY_LISTEN")]
+    pub telemetry_listen: Option<SocketAddr>,
+
+    /// Serve CPU profiles on the telemetry listener (default: false).
+    #[arg(
+        long,
+        env = "MOLCAJETE_SUNSHINE_PROFILING",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value_t = false
+    )]
+    pub profiling: bool,
 }
 
 /// Validated runtime configuration.
@@ -70,9 +96,20 @@ pub struct Config {
     pub turn_username: Option<String>,
     pub turn_password: Option<String>,
     pub log_level: String,
+    pub log_format: LogFormat,
+    pub telemetry_listen: Option<SocketAddr>,
+    pub profiling: bool,
 }
 
 impl Config {
+    /// Returns resolved telemetry listener and logging settings.
+    pub fn telemetry(&self) -> TelemetryConfig {
+        TelemetryConfig {
+            log_format: self.log_format,
+            telemetry_listen: self.telemetry_listen,
+            profiling: self.profiling,
+        }
+    }
     /// Resolve runtime config from parsed CLI/env options.
     pub fn from_args(args: CliArgs) -> anyhow::Result<Self> {
         if args.shared_secret.is_some() && args.shared_secret_file.is_some() {
@@ -126,6 +163,9 @@ impl Config {
             turn_username: args.turn_username.filter(|s| !s.is_empty()),
             turn_password: args.turn_password.filter(|s| !s.is_empty()),
             log_level: args.log_level,
+            log_format: args.log_format,
+            telemetry_listen: args.telemetry_listen,
+            profiling: args.profiling,
         })
     }
 }
@@ -159,6 +199,27 @@ mod tests {
 
         let muxed = CliArgs::try_parse_from(["molcajete-sunshine", "--webrtc-udp-port", "4831"])?;
         assert_eq!(Config::from_args(muxed)?.webrtc_udp_port, Some(4831));
+        Ok(())
+    }
+
+    #[test]
+    fn telemetry_flags_parse_defaults_and_overrides() -> anyhow::Result<()> {
+        let defaults = Config::from_args(CliArgs::try_parse_from(["molcajete-sunshine"])?)?;
+        assert_eq!(defaults.log_format, LogFormat::Text);
+        assert_eq!(defaults.telemetry_listen, None);
+        assert!(!defaults.profiling);
+
+        let configured = Config::from_args(CliArgs::try_parse_from([
+            "molcajete-sunshine",
+            "--log-format",
+            "json",
+            "--telemetry-listen",
+            "127.0.0.1:9102",
+            "--profiling",
+        ])?)?;
+        assert_eq!(configured.log_format, LogFormat::Json);
+        assert_eq!(configured.telemetry_listen, Some("127.0.0.1:9102".parse()?));
+        assert!(configured.profiling);
         Ok(())
     }
 }

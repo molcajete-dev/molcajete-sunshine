@@ -4,6 +4,7 @@ mod manifest;
 mod server;
 mod session;
 mod sunshine;
+mod telemetry;
 mod webrtc_bridge;
 mod ws;
 
@@ -13,7 +14,6 @@ use std::time::Duration;
 use clap::Parser;
 use tokio::net::TcpListener;
 use tracing::info;
-use tracing_subscriber::EnvFilter;
 
 use crate::config::{CliArgs, Config};
 use crate::server::{AppState, build_router};
@@ -26,9 +26,9 @@ async fn main() -> anyhow::Result<()> {
     let args = CliArgs::parse();
     let cfg = Config::from_args(args)?;
 
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cfg.log_level));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    telemetry::init_logging(cfg.log_format, &cfg.log_level);
+    telemetry::start(&cfg.telemetry(), "sunshine").await?;
+    metrics::gauge!("molcajete_sunshine_sessions_active").set(0.0);
 
     let webrtc = WebRtcContext::init(&cfg).await?;
     let state = AppState::new(cfg.shared_secret.clone(), webrtc);
