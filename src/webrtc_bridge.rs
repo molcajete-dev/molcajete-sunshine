@@ -1,5 +1,5 @@
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, anyhow};
@@ -14,8 +14,9 @@ use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_HEVC, MIME_TYPE_OPUS, MediaEngine};
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::ice::network_type::NetworkType;
 use webrtc::ice::udp_mux::{UDPMuxDefault, UDPMuxParams};
-use webrtc::ice::udp_network::UDPNetwork;
+use webrtc::ice::udp_network::{EphemeralUDP, UDPNetwork};
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
 use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
 use webrtc::ice_transport::ice_server::RTCIceServer;
@@ -23,8 +24,12 @@ use webrtc::interceptor::registry::Registry;
 use webrtc::media::Sample;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
+use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+use webrtc::rtp_transceiver::rtp_sender::RTCRtpSender;
 use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
@@ -41,10 +46,11 @@ pub struct IceServerConfig {
     pub credential: Option<String>,
 }
 
-/// Shared WebRTC configuration and single-port UDP mux across all active sessions.
+/// Shared WebRTC configuration and UDP transport across all active sessions.
 #[derive(Clone)]
 pub struct WebRtcContext {
     udp_network: UDPNetwork,
+    mux_single_ip: bool,
     public_ip: Option<String>,
     ice_servers: Vec<RTCIceServer>,
     client_ice_servers: Vec<IceServerConfig>,
@@ -52,31 +58,40 @@ pub struct WebRtcContext {
 
 impl WebRtcContext {
     pub async fn init(cfg: &Config) -> anyhow::Result<Option<Self>> {
-        if cfg.webrtc_udp_port == 0 {
-            info!("WebRTC disabled (--webrtc-udp-port=0); sessions will use WebSocket fallback");
-            return Ok(None);
-        }
-
-        let bind_addr: SocketAddr = ([0, 0, 0, 0], cfg.webrtc_udp_port).into();
-        let udp_socket = UdpSocket::bind(bind_addr)
-            .await
-            .with_context(|| format!("failed to bind WebRTC UDP mux on {bind_addr}"))?;
-        let udp_mux = UDPMuxDefault::new(UDPMuxParams::new(udp_socket));
-        info!(
-            port = cfg.webrtc_udp_port,
-            "WebRTC single-port UDP mux ready"
-        );
+        let (udp_network, mux_single_ip) = match cfg.webrtc_udp_port {
+            Some(0) => {
+                info!(
+                    "WebRTC disabled (--webrtc-udp-port=0); sessions will use WebSocket fallback"
+                );
+                return Ok(None);
+            }
+            None => {
+                info!("WebRTC ephemeral per-interface UDP ready");
+                (UDPNetwork::Ephemeral(EphemeralUDP::default()), false)
+            }
+            Some(port) => {
+                let bind_addr: SocketAddr = ([0, 0, 0, 0], port).into();
+                let udp_socket = UdpSocket::bind(bind_addr)
+                    .await
+                    .with_context(|| format!("failed to bind WebRTC UDP mux on {bind_addr}"))?;
+                let udp_mux = UDPMuxDefault::new(UDPMuxParams::new(udp_socket));
+                info!(port, "WebRTC single-port UDP mux ready");
+                (UDPNetwork::Muxed(udp_mux), true)
+            }
+        };
 
         let mut ice_servers = Vec::new();
         let mut client_ice_servers = Vec::new();
 
-        // Only attach STUN when 1:1 NAT public IP is not forcing Srflx/Host override,
-        // because webrtc-ice disallows STUN + ICECandidateTypeSrflx together.
+        // Always expose STUN to the browser client; only attach STUN on the server when
+        // 1:1 NAT public IP is unset so we do not issue redundant STUN queries.
         if let Some(stun) = &cfg.stun_server {
-            ice_servers.push(RTCIceServer {
-                urls: vec![stun.clone()],
-                ..Default::default()
-            });
+            if cfg.webrtc_public_ip.is_none() {
+                ice_servers.push(RTCIceServer {
+                    urls: vec![stun.clone()],
+                    ..Default::default()
+                });
+            }
             client_ice_servers.push(IceServerConfig {
                 urls: vec![stun.clone()],
                 username: None,
@@ -98,7 +113,8 @@ impl WebRtcContext {
         }
 
         Ok(Some(Self {
-            udp_network: UDPNetwork::Muxed(udp_mux),
+            udp_network,
+            mux_single_ip,
             public_ip: cfg.webrtc_public_ip.clone(),
             ice_servers,
             client_ice_servers,
@@ -108,6 +124,14 @@ impl WebRtcContext {
     pub fn client_ice_servers(&self) -> &[IceServerConfig] {
         &self.client_ice_servers
     }
+}
+
+/// Returns the primary outbound IPv4 address via OS routing table lookup without sending traffic.
+fn primary_local_ipv4() -> Option<IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    (ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
 }
 
 /// Active WebRTC peer connection and RTP tracks for one streaming session.
@@ -135,6 +159,7 @@ impl WebRtcSession {
         params: WebRtcOfferParams,
         ice_tx: mpsc::UnboundedSender<RTCIceCandidateInit>,
         input_tx: mpsc::UnboundedSender<InputMessage>,
+        idr_tx: mpsc::UnboundedSender<()>,
     ) -> anyhow::Result<(Self, String)> {
         let WebRtcOfferParams {
             offer_sdp,
@@ -154,6 +179,22 @@ impl WebRtcSession {
 
         let mut setting_engine = SettingEngine::default();
         setting_engine.set_udp_network(ctx.udp_network.clone());
+        if ctx.mux_single_ip {
+            // Single-port UDPMuxDefault binds 0.0.0.0:<port>; webrtc-ice clones the same
+            // UDPMuxConn for every gathered local IP, so restrict mux gathering to one IPv4
+            // address to avoid competing recv_loop tasks stealing STUN/DTLS packets.
+            setting_engine.set_network_types(vec![NetworkType::Udp4]);
+            let selected_ip: Arc<OnceLock<IpAddr>> = Arc::new(OnceLock::new());
+            if let Some(primary) = primary_local_ipv4() {
+                let _ = selected_ip.set(primary);
+            }
+            setting_engine.set_ip_filter(Box::new(move |ip| {
+                ip.is_ipv4()
+                    && !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && *selected_ip.get_or_init(|| ip) == ip
+            }));
+        }
         if let Some(public_ip) = &ctx.public_ip {
             setting_engine.set_nat_1to1_ips(vec![public_ip.clone()], RTCIceCandidateType::Host);
         }
@@ -185,9 +226,11 @@ impl WebRtcSession {
             "video".to_owned(),
             "sunshine".to_owned(),
         ));
-        pc.add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>)
+        let video_sender = pc
+            .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>)
             .await
             .map_err(|e| anyhow!("{e}"))?;
+        spawn_video_rtcp_reader(video_sender, idr_tx.clone());
 
         let audio_track = if audio_enabled {
             let track = Arc::new(TrackLocalStaticSample::new(
@@ -200,13 +243,24 @@ impl WebRtcSession {
                 "audio".to_owned(),
                 "sunshine".to_owned(),
             ));
-            pc.add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
+            let audio_sender = pc
+                .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
+            spawn_audio_rtcp_drain(audio_sender);
             Some(track)
         } else {
             None
         };
+
+        pc.on_peer_connection_state_change(Box::new(move |state: RTCPeerConnectionState| {
+            let idr_tx = idr_tx.clone();
+            Box::pin(async move {
+                if state == RTCPeerConnectionState::Connected {
+                    let _ = idr_tx.send(());
+                }
+            })
+        }));
 
         pc.on_ice_candidate(Box::new(move |candidate: Option<RTCIceCandidate>| {
             let ice_tx = ice_tx.clone();
@@ -305,5 +359,86 @@ impl WebRtcSession {
         if let Err(err) = self.pc.close().await {
             debug!(error = %err, "WebRTC peer connection close error");
         }
+    }
+}
+
+fn spawn_video_rtcp_reader(sender: Arc<RTCRtpSender>, idr_tx: mpsc::UnboundedSender<()>) {
+    tokio::spawn(async move {
+        while let Ok((packets, _)) = sender.read_rtcp().await {
+            if packets.iter().any(|pkt| {
+                pkt.as_any().is::<PictureLossIndication>() || pkt.as_any().is::<FullIntraRequest>()
+            }) {
+                let _ = idr_tx.send(());
+            }
+        }
+    });
+}
+
+fn spawn_audio_rtcp_drain(sender: Arc<RTCRtpSender>) {
+    tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::config::CliArgs;
+
+    fn test_config(webrtc_udp_port: Option<u16>, webrtc_public_ip: Option<&str>) -> Config {
+        let mut args = vec!["molcajete-sunshine"];
+        let port_str = webrtc_udp_port.map(|p| p.to_string());
+        if let Some(p) = &port_str {
+            args.push("--webrtc-udp-port");
+            args.push(p);
+        }
+        if let Some(ip) = webrtc_public_ip {
+            args.push("--webrtc-public-ip");
+            args.push(ip);
+        }
+        let parsed = CliArgs::parse_from(args);
+        Config::from_args(parsed).unwrap_or_else(|err| panic!("valid test config: {err}"))
+    }
+
+    #[tokio::test]
+    async fn init_returns_none_when_disabled() -> anyhow::Result<()> {
+        let cfg = test_config(Some(0), None);
+        assert!(WebRtcContext::init(&cfg).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn init_uses_ephemeral_by_default_and_skips_server_stun_with_public_ip()
+    -> anyhow::Result<()> {
+        let cfg_default = test_config(None, None);
+        let ctx = WebRtcContext::init(&cfg_default)
+            .await?
+            .ok_or_else(|| anyhow!("expected WebRtcContext"))?;
+        assert!(!ctx.mux_single_ip);
+        assert_eq!(ctx.ice_servers.len(), 1);
+        assert_eq!(ctx.client_ice_servers.len(), 1);
+
+        let cfg_nat = test_config(None, Some("203.0.113.10"));
+        let ctx_nat = WebRtcContext::init(&cfg_nat)
+            .await?
+            .ok_or_else(|| anyhow!("expected WebRtcContext"))?;
+        assert!(!ctx_nat.mux_single_ip);
+        assert!(ctx_nat.ice_servers.is_empty());
+        assert_eq!(ctx_nat.client_ice_servers.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn init_binds_single_ip_mux_when_explicit_port_given() -> anyhow::Result<()> {
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let port = probe.local_addr()?.port();
+        drop(probe);
+
+        let cfg = test_config(Some(port), None);
+        let ctx = WebRtcContext::init(&cfg)
+            .await?
+            .ok_or_else(|| anyhow!("expected WebRtcContext"))?;
+        assert!(ctx.mux_single_ip);
+        Ok(())
     }
 }

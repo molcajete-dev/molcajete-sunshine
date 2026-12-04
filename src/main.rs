@@ -35,11 +35,16 @@ async fn main() -> anyhow::Result<()> {
 
     spawn_reaper(Arc::clone(&state));
 
+    let webrtc_mode = match cfg.webrtc_udp_port {
+        None => "ephemeral".to_string(),
+        Some(0) => "disabled".to_string(),
+        Some(port) => port.to_string(),
+    };
     let listener = TcpListener::bind(cfg.listen).await?;
     info!(
         listen = %cfg.listen,
         auth = cfg.shared_secret.is_some(),
-        webrtc_udp_port = cfg.webrtc_udp_port,
+        webrtc_udp_port = %webrtc_mode,
         "molcajete-sunshine plugin listening"
     );
 
