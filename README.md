@@ -15,7 +15,7 @@ Browser (molcajete React UI)
         └── WebRTC Media & Input  ◀── UDP Mux (:4831/udp) ──▶ molcajete-sunshine ──▶ Sunshine / Apollo Host
 ```
 
-- **WebRTC first, WebSocket fallback**: Video (H.264 / HEVC passthrough) and audio (Opus) stream over WebRTC with a single shared `UDPMux` port (`4831/udp` by default). Input uses two DataChannels (`input-reliable` for keyboard/clicks/control, `input-realtime` unordered/unreliable for mouse deltas and gamepad axes). When UDP is blocked or `transport = "ws"` is selected, media and input fall back automatically over the proxied WebSocket using browser WebCodecs (`VideoDecoder` + `AudioDecoder`).
+- **WebRTC first, WebSocket fallback**: Video (H.264 / HEVC passthrough) and audio (Opus) stream over WebRTC using per-interface ephemeral UDP sockets by default (or a single multiplexed `UDPMux` port on the primary IPv4 interface when `--webrtc-udp-port` is set). Input uses two DataChannels (`input-reliable` for keyboard/clicks/control, `input-realtime` unordered/unreliable for mouse deltas and gamepad axes). When UDP is blocked or `transport = "ws"` is selected, media and input fall back automatically over the proxied WebSocket using browser WebCodecs (`VideoDecoder` + `AudioDecoder`).
 - **Gateway-managed secrets**: RSA client certificate/key and server certificate generated during Sunshine PIN pairing are returned to `molcajete-gateway` via `setParameters` and stored encrypted with AES-256-GCM.
 - **Single self-contained binary**: Built frontend assets from `web/dist/` are embedded into the Rust binary via `rust-embed`.
 
@@ -43,11 +43,10 @@ MOLCAJETE_PLUGINS=sunshine=http://127.0.0.1:4830
 # 1. Build embedded web player
 (cd web && bun install && bun run build)
 
-# 2. Run plugin server
+# 2. Run plugin server (omit --webrtc-udp-port for ephemeral UDP, or pass e.g. 4831 to mux on one port)
 cargo run -- \
   --listen 0.0.0.0:4830 \
-  --shared-secret-file /etc/molcajete/sunshine.key \
-  --webrtc-udp-port 4831
+  --shared-secret-file /etc/molcajete/sunshine.key
 ```
 
 ### Options
@@ -57,7 +56,7 @@ cargo run -- \
 | `--listen` / `MOLCAJETE_SUNSHINE_LISTEN` | `0.0.0.0:4830` | HTTP/WebSocket bind address for manifest, `/internal/*`, `/ws`, and `/client/*` |
 | `--shared-secret` / `MOLCAJETE_SUNSHINE_SHARED_SECRET` | none | Bearer token required on `/manifest.json` and `/internal/*` |
 | `--shared-secret-file` / `MOLCAJETE_SUNSHINE_SHARED_SECRET_FILE` | none | Path to file containing the shared bearer token |
-| `--webrtc-udp-port` / `MOLCAJETE_SUNSHINE_WEBRTC_UDP_PORT` | `4831` | Single multiplexed UDP port for WebRTC media/DataChannels (`0` disables WebRTC and forces WS) |
+| `--webrtc-udp-port` / `MOLCAJETE_SUNSHINE_WEBRTC_UDP_PORT` | unset (ephemeral) | WebRTC UDP mode: unset uses ephemeral per-interface UDP sockets; `0` disables WebRTC and forces WS; `1..=65535` binds a single multiplexed UDP port on the primary IPv4 interface |
 | `--webrtc-public-ip` / `MOLCAJETE_SUNSHINE_WEBRTC_PUBLIC_IP` | none | Optional 1:1 NAT public IP advertised as WebRTC host candidate |
 | `--stun-server` / `MOLCAJETE_SUNSHINE_STUN_SERVER` | `stun:stun.l.google.com:19302` | STUN URL sent to browser & used when NAT mapping is absent (empty disables) |
 | `--turn-server` / `MOLCAJETE_SUNSHINE_TURN_SERVER` | none | Optional TURN server URL |
