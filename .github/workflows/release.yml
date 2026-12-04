@@ -92,18 +92,22 @@ jobs:
             runner: ubuntu-22.04
             ext: tar.gz
             bin_ext: ""
+            cargo_profile: profiling
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
             ext: tar.gz
             bin_ext: ""
+            cargo_profile: profiling
           - target: aarch64-apple-darwin
             runner: macos-15
             ext: tar.gz
             bin_ext: ""
+            cargo_profile: profiling
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
             ext: zip
             bin_ext: ".exe"
+            cargo_profile: release
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -121,12 +125,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build molcajete-sunshine (with embedded web player)
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --profile ${{ matrix.cargo_profile }} --locked --target ${{ matrix.target }}
 
       - name: Smoke test binary
         shell: bash
         run: |
-          TARGET_DIR="target/${{ matrix.target }}/release"
+          TARGET_DIR="target/${{ matrix.target }}/${{ matrix.cargo_profile }}"
           "${TARGET_DIR}/molcajete-sunshine${{ matrix.bin_ext }}" --version
 
       - name: Package archive (Unix)
@@ -135,11 +139,12 @@ jobs:
         env:
           TAG: ${{ needs.validate-and-web.outputs.tag }}
           TARGET: ${{ matrix.target }}
+          CARGO_PROFILE: ${{ matrix.cargo_profile }}
         run: |
           STAGE="molcajete-sunshine-${TAG}-${TARGET}"
           mkdir -p "${STAGE}/systemd" dist
-          cp "target/${TARGET}/release/molcajete-sunshine" "${STAGE}/"
-          cp LICENSE README.md "${STAGE}/"
+          cp "target/${TARGET}/${CARGO_PROFILE}/molcajete-sunshine" "${STAGE}/"
+          cp sunshine.example.toml LICENSE README.md "${STAGE}/"
           cp deploy/systemd/molcajete-sunshine.service "${STAGE}/systemd/"
           tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 
@@ -149,11 +154,12 @@ jobs:
         env:
           TAG: ${{ needs.validate-and-web.outputs.tag }}
           TARGET: ${{ matrix.target }}
+          CARGO_PROFILE: ${{ matrix.cargo_profile }}
         run: |
           $stage = "molcajete-sunshine-$env:TAG-$env:TARGET"
           New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
-          Copy-Item "target/$env:TARGET/release/molcajete-sunshine.exe" "$stage/"
-          Copy-Item LICENSE, README.md, deploy/windows/run-sunshine.ps1 "$stage/"
+          Copy-Item "target/$env:TARGET/$env:CARGO_PROFILE/molcajete-sunshine.exe" "$stage/"
+          Copy-Item sunshine.example.toml, LICENSE, README.md, deploy/windows/run-sunshine.ps1 "$stage/"
           Compress-Archive -Path $stage -DestinationPath "dist/$stage.zip" -Force
 
       - uses: actions/upload-artifact@v4
@@ -197,7 +203,7 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           build-args: |
-            CARGO_PROFILE=release
+            CARGO_PROFILE=profiling
           labels: |
             org.opencontainers.image.version=${{ needs.validate-and-web.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -383,15 +389,25 @@ jobs:
 
             def install
               bin.install "molcajete-sunshine"
+              pkgshare.install "sunshine.example.toml"
             end
 
             def post_install
               (etc/"molcajete").mkpath
               (var/"log").mkpath
+
+              conf = etc/"molcajete/sunshine.toml"
+              unless conf.exist?
+                conf.write <<~TOML
+                  # User-owned configuration for molcajete-sunshine (preserved across upgrades).
+                  # Full reference: #{pkgshare}/sunshine.example.toml
+                  listen = "127.0.0.1:4830"
+                TOML
+              end
             end
 
             service do
-              run [opt_bin/"molcajete-sunshine", "--listen", "127.0.0.1:4830"]
+              run [opt_bin/"molcajete-sunshine", "--config", etc/"molcajete/sunshine.toml"]
               working_dir etc/"molcajete"
               keep_alive true
               log_path var/"log/molcajete-sunshine.log"
@@ -400,11 +416,14 @@ jobs:
 
             def caveats
               <<~EOS
-                Run with a shared secret matched by molcajete-gateway:
-                  molcajete-sunshine --listen 127.0.0.1:4830 --shared-secret-file #{etc}/molcajete/sunshine.key
+                Configuration lives in (preserved across upgrades):
+                  #{etc}/molcajete/sunshine.toml
 
-                Or start without a shared secret on localhost using Homebrew services:
-                  brew services start molcajete-sunshine
+                Reload `profiling` without restarting:
+                  pkill -HUP -x molcajete-sunshine
+
+                Or run with a shared secret:
+                  molcajete-sunshine --config #{etc}/molcajete/sunshine.toml --shared-secret-file #{etc}/molcajete/sunshine.key
               EOS
             end
 
