@@ -5,6 +5,8 @@
 # `profiling` at runtime without dropping sessions.
 
 listen = "127.0.0.1:4830"
+# Required, here or as --shared-secret-file / MOLCAJETE_SUNSHINE_SHARED_SECRET_FILE:
+# the secret that molcajete-gateway has for this plugin.
 # shared_secret_file = "/opt/homebrew/etc/molcajete/sunshine.key"
 
 # Single UDP port for multiplexing WebRTC connections; omit for ephemeral ports
