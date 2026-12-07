@@ -35,7 +35,10 @@ Or via CLI / environment variable:
 
 ```sh
 MOLCAJETE_PLUGINS=sunshine=http://127.0.0.1:4830
+MOLCAJETE_PLUGIN_SUNSHINE_SHARED_SECRET_FILE=/etc/molcajete/sunshine.key
 ```
+
+The shared secret is required on both sides: the gateway does not start with a plugin that has none, and `molcajete-sunshine` does not start without `--shared-secret-file` or `--shared-secret`.
 
 ## Prebuilt Releases
 
@@ -82,8 +85,8 @@ cargo run -- \
 | Flag / Env | Default | Description |
 | --- | --- | --- |
 | `--listen` / `MOLCAJETE_SUNSHINE_LISTEN` | `0.0.0.0:4830` | HTTP/WebSocket bind address for manifest, `/internal/*`, `/ws`, and `/client/*` |
-| `--shared-secret` / `MOLCAJETE_SUNSHINE_SHARED_SECRET` | none | Bearer token required on `/manifest.json` and `/internal/*` |
-| `--shared-secret-file` / `MOLCAJETE_SUNSHINE_SHARED_SECRET_FILE` | none | Path to file containing the shared bearer token |
+| `--shared-secret` / `MOLCAJETE_SUNSHINE_SHARED_SECRET` | required (or the file) | Bearer token required on `/manifest.json` and `/internal/*` |
+| `--shared-secret-file` / `MOLCAJETE_SUNSHINE_SHARED_SECRET_FILE` | required (or the secret) | Path to file containing the shared bearer token |
 | `--webrtc-udp-port` / `MOLCAJETE_SUNSHINE_WEBRTC_UDP_PORT` | unset (ephemeral) | WebRTC UDP mode: unset uses ephemeral per-interface UDP sockets; `0` disables WebRTC and forces WS; `1..=65535` binds a single multiplexed UDP port on the primary IPv4 interface |
 | `--webrtc-public-ip` / `MOLCAJETE_SUNSHINE_WEBRTC_PUBLIC_IP` | none | Optional 1:1 NAT public IP advertised as WebRTC host candidate |
 | `--stun-server` / `MOLCAJETE_SUNSHINE_STUN_SERVER` | `stun:stun.l.google.com:19302` | STUN URL sent to browser & used when NAT mapping is absent (empty disables) |

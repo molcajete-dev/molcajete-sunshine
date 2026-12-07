@@ -4,10 +4,12 @@
 #   sudo useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin molcajete || true
 #   sudo install -d -o molcajete -g molcajete /etc/molcajete
 #   sudo install -m 755 molcajete-sunshine /usr/local/bin/molcajete-sunshine
-#   # Generate a shared secret readable by both molcajete-gateway and molcajete-sunshine:
-#   #   openssl rand -hex 32 | sudo tee /etc/molcajete/sunshine.key >/dev/null
-#   #   sudo chown molcajete:molcajete /etc/molcajete/sunshine.key
-#   #   sudo chmod 600 /etc/molcajete/sunshine.key
+#   # The shared secret, which the plugin does not start without and which
+#   # molcajete-gateway needs as well ([[plugins]] shared_secret_file):
+#   openssl rand -hex 32 | sudo tee /etc/molcajete/sunshine.key >/dev/null
+#   sudo chown molcajete:molcajete /etc/molcajete/sunshine.key
+#   sudo chmod 600 /etc/molcajete/sunshine.key
+#   echo MOLCAJETE_SUNSHINE_SHARED_SECRET_FILE=/etc/molcajete/sunshine.key | sudo tee -a /etc/molcajete/sunshine.env >/dev/null
 #   sudo install -m 644 deploy/systemd/molcajete-sunshine.service /etc/systemd/system/molcajete-sunshine.service
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now molcajete-sunshine

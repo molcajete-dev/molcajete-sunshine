@@ -77,7 +77,6 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(cfg.listen).await?;
     info!(
         listen = %cfg.listen,
-        auth = cfg.shared_secret.is_some(),
         webrtc_udp_port = %webrtc_mode,
         "molcajete-sunshine plugin listening"
     );
