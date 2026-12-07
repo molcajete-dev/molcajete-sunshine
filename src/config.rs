@@ -168,7 +168,25 @@ impl Config {
     pub fn load(args: &CliArgs) -> anyhow::Result<(Self, Option<PathBuf>)> {
         let (file, loaded_from) =
             FileConfig::load_optional(args.config.as_deref(), Path::new(DEFAULT_CONFIG_FILE))?;
-        Ok((Self::resolve(args, &file)?, loaded_from))
+        let config = Self::resolve(args, &file)?;
+        config.require_shared_secret()?;
+        Ok((config, loaded_from))
+    }
+
+    /// The shared secret, which the server does not run without: anyone
+    /// who reached it could otherwise start sessions and read the
+    /// decrypted connection parameters that molcajete-gateway sends to
+    /// `/internal/*`. The gateway requires the secret on its side too.
+    pub fn require_shared_secret(&self) -> anyhow::Result<&str> {
+        match self.shared_secret.as_deref() {
+            Some(secret) => Ok(secret),
+            None => bail!(
+                "a shared secret is required: set shared_secret_file or shared_secret in \
+                 sunshine.toml, or --shared-secret-file / --shared-secret \
+                 (MOLCAJETE_SUNSHINE_SHARED_SECRET_FILE, MOLCAJETE_SUNSHINE_SHARED_SECRET), to the \
+                 secret that molcajete-gateway has for this plugin"
+            ),
+        }
     }
 
     /// Resolves effective settings from parsed CLI/env options and a config file.
@@ -351,6 +369,20 @@ mod tests {
         assert_eq!(cfg.log_format, LogFormat::Text);
         assert_eq!(cfg.telemetry_listen, None);
         assert!(!cfg.profiling);
+        Ok(())
+    }
+
+    #[test]
+    fn a_shared_secret_is_required_to_run() -> anyhow::Result<()> {
+        let bare = Config::from_args(CliArgs::try_parse_from(["molcajete-sunshine"])?)?;
+        let error = bare.require_shared_secret().unwrap_err().to_string();
+        assert!(
+            error.contains("MOLCAJETE_SUNSHINE_SHARED_SECRET_FILE"),
+            "{error}"
+        );
+
+        let args = CliArgs::try_parse_from(["molcajete-sunshine", "--shared-secret", " abc "])?;
+        assert_eq!(Config::from_args(args)?.require_shared_secret()?, "abc");
         Ok(())
     }
 
